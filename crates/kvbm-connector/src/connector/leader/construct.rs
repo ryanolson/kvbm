@@ -126,6 +126,7 @@ async fn register_indexer_only(
             max_seq_len,
             manifest,
             create_kind: CreateKind::Block,
+            lane_holders: Vec::new(),
         })],
         Some(handshake.runtime_summary.clone()),
     )

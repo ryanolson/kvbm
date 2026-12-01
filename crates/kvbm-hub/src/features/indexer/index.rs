@@ -42,6 +42,10 @@ pub enum BindError {
         existing: CreateKind,
         requested: CreateKind,
     },
+    #[error(
+        "lane holder {holder} is the instance itself, a duplicate, or a holder of another instance"
+    )]
+    LaneHolderConflict { holder: u128 },
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +53,10 @@ struct IndexerBinding {
     manifest: CacheManifestId,
     kind: CreateKind,
     poisoned: bool,
+    /// The registered instance whose events this holder publishes. A
+    /// registered instance is its own owner, and each of its lane holders
+    /// names it.
+    owner: u128,
 }
 
 struct ManifestIndex {
@@ -155,9 +163,46 @@ impl ManifestIndexes {
         Ok(())
     }
 
+    /// The checks of the lane holders of [`Self::bind`], with no change to
+    /// any binding. A lane holder is not the instance, appears one time, and
+    /// is not a holder of another instance.
+    pub fn check_lane_holders(
+        &self,
+        instance: u128,
+        lane_holders: &[u128],
+    ) -> Result<(), BindError> {
+        Self::check_lane_holders_in(&self.bindings.read(), instance, lane_holders)
+    }
+
+    fn check_lane_holders_in(
+        bindings: &HashMap<u128, IndexerBinding>,
+        instance: u128,
+        lane_holders: &[u128],
+    ) -> Result<(), BindError> {
+        for (position, &holder) in lane_holders.iter().enumerate() {
+            if holder == instance
+                || lane_holders[..position].contains(&holder)
+                || bindings
+                    .get(&holder)
+                    .is_some_and(|binding| binding.owner != instance)
+            {
+                return Err(BindError::LaneHolderConflict { holder });
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind `instance` and its lane holders to `manifest`.
+    ///
+    /// An instance with more than one execution lane can publish the events
+    /// of each lane under a holder of its own, so a router reads the depth of
+    /// each lane. A lane holder lives and dies with its instance: a new bind
+    /// replaces the lane holders of the instance, and [`Self::unbind`] and
+    /// [`Self::clear_instance`] apply to each of them.
     pub fn bind(
         &self,
         instance: u128,
+        lane_holders: &[u128],
         manifest: &CacheManifest,
         kind: CreateKind,
         max_seq_len: Option<usize>,
@@ -165,12 +210,17 @@ impl ManifestIndexes {
         let manifest_id = manifest.id();
         let mut bindings = self.bindings.write();
         self.check_bind(manifest, kind)?;
+        Self::check_lane_holders_in(&bindings, instance, lane_holders)?;
 
-        let previous = bindings.get(&instance).copied();
-        if let Some(previous) = previous
-            && previous.manifest != manifest_id
-        {
-            self.mutate_index(previous.manifest, instance, CarrierFeedOp::RemoveHolder);
+        let previous = Self::holders_of(&bindings, instance);
+        for (holder, binding) in &previous {
+            let stays = *holder == instance || lane_holders.contains(holder);
+            if !stays || binding.manifest != manifest_id {
+                self.mutate_index(binding.manifest, *holder, CarrierFeedOp::RemoveHolder);
+            }
+            if !stays {
+                bindings.remove(holder);
+            }
         }
 
         if !self.indexes.contains_key(&manifest_id) {
@@ -185,45 +235,71 @@ impl ManifestIndexes {
             index.index.grow_to((max_seq_len / self.block_size) as u64);
         }
 
-        bindings.insert(
-            instance,
-            IndexerBinding {
-                manifest: manifest_id,
-                kind,
-                poisoned: false,
-            },
-        );
-        if let Some(previous) = previous
-            && previous.manifest != manifest_id
-            && !bindings
-                .values()
-                .any(|binding| binding.manifest == previous.manifest)
-        {
-            self.indexes.remove(&previous.manifest);
+        for &holder in std::iter::once(&instance).chain(lane_holders) {
+            bindings.insert(
+                holder,
+                IndexerBinding {
+                    manifest: manifest_id,
+                    kind,
+                    poisoned: false,
+                    owner: instance,
+                },
+            );
+        }
+        for (_, binding) in previous {
+            self.drop_unbound_index(&bindings, binding.manifest);
         }
         Ok(())
     }
 
+    /// Remove `instance` and its lane holders.
     pub fn unbind(&self, instance: u128) {
         let mut bindings = self.bindings.write();
-        let Some(binding) = bindings.remove(&instance) else {
-            return;
-        };
-        self.mutate_index(binding.manifest, instance, CarrierFeedOp::RemoveHolder);
-        if !bindings
-            .values()
-            .any(|other| other.manifest == binding.manifest)
-        {
-            self.indexes.remove(&binding.manifest);
+        let holders = Self::holders_of(&bindings, instance);
+        for (holder, binding) in &holders {
+            bindings.remove(holder);
+            self.mutate_index(binding.manifest, *holder, CarrierFeedOp::RemoveHolder);
+        }
+        for (_, binding) in holders {
+            self.drop_unbound_index(&bindings, binding.manifest);
         }
     }
 
+    /// Drop the index entries of `instance` and its lane holders, and keep
+    /// their bindings.
     pub fn clear_instance(&self, instance: u128) {
         let bindings = self.bindings.read();
-        let Some(binding) = bindings.get(&instance) else {
-            return;
-        };
-        self.mutate_index(binding.manifest, instance, CarrierFeedOp::RemoveHolder);
+        for (holder, binding) in Self::holders_of(&bindings, instance) {
+            self.mutate_index(binding.manifest, holder, CarrierFeedOp::RemoveHolder);
+        }
+    }
+
+    /// The holders that `instance` owns, itself first.
+    fn holders_of(
+        bindings: &HashMap<u128, IndexerBinding>,
+        instance: u128,
+    ) -> Vec<(u128, IndexerBinding)> {
+        let mut holders = bindings
+            .iter()
+            .filter(|(_, binding)| binding.owner == instance)
+            .map(|(&holder, &binding)| (holder, binding))
+            .collect::<Vec<_>>();
+        holders.sort_unstable_by_key(|&(holder, _)| (holder != instance, holder));
+        holders
+    }
+
+    /// Remove the index of `manifest` when no binding names it.
+    fn drop_unbound_index(
+        &self,
+        bindings: &HashMap<u128, IndexerBinding>,
+        manifest: CacheManifestId,
+    ) {
+        if !bindings
+            .values()
+            .any(|binding| binding.manifest == manifest)
+        {
+            self.indexes.remove(&manifest);
+        }
     }
 
     pub fn apply(&self, batch: KvbmCacheEvents) -> ApplyOutcome {
@@ -338,16 +414,29 @@ impl ManifestIndexes {
     ///
     /// `hashes` must be ordered by ascending `position()`, as produced by
     /// `positional_lineage_hashes`. Unsorted input may return a shallower result.
+    ///
+    /// Each holder is a registered instance: the hit of a lane holder names
+    /// the instance that owns the lane, one time. A peer opens a session to an
+    /// instance, not to a lane.
     pub fn query_holders(
         &self,
         manifest: CacheManifestId,
         hashes: &[SequenceHash],
     ) -> Option<(SequenceHash, Vec<u128>, CreateKind)> {
+        let bindings = self.bindings.read();
         let index = self.indexes.get(&manifest)?;
-        index
-            .index
-            .deepest(hashes)
-            .map(|hit| (hit.hash, hit.holders, index.kind))
+        index.index.deepest(hashes).map(|hit| {
+            let owners = hit
+                .holders
+                .into_iter()
+                .map(|holder| {
+                    bindings
+                        .get(&holder)
+                        .map_or(holder, |binding| binding.owner)
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            (hit.hash, owners.into_iter().collect(), index.kind)
+        })
     }
 
     /// Kind of a manifest that has at least one binding or applied event; None if unknown.
@@ -356,7 +445,8 @@ impl ManifestIndexes {
     }
 
     /// Each holder's deepest held hash. `hashes` must be ordered by ascending
-    /// `position()`. Empty if the manifest is unknown.
+    /// `position()`. Empty if the manifest is unknown. A lane holder reports
+    /// the depth of its lane, apart from the other lanes of its instance.
     pub fn deepest_by_holder(
         &self,
         manifest: CacheManifestId,
@@ -512,7 +602,9 @@ mod tests {
     fn feed_sequence_advances_without_a_publisher() {
         let indexes = ManifestIndexes::new(16, 4).unwrap();
         let manifest = manifest(10, false);
-        indexes.bind(1, &manifest, CreateKind::Block, None).unwrap();
+        indexes
+            .bind(1, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
         indexes.apply(create(plhs(4, 2, 1337), 1));
         assert_eq!(indexes.feed_snapshot().seq, 1);
     }
@@ -523,10 +615,10 @@ mod tests {
         let mut receiver = feed_receiver(&indexes);
         let initial_manifest = manifest(11, false);
         indexes
-            .bind(1, &initial_manifest, CreateKind::Block, None)
+            .bind(1, &[], &initial_manifest, CreateKind::Block, None)
             .unwrap();
         indexes
-            .bind(2, &initial_manifest, CreateKind::Block, None)
+            .bind(2, &[], &initial_manifest, CreateKind::Block, None)
             .unwrap();
         let hashes = plhs(4, 3, 1337);
         assert_eq!(
@@ -556,7 +648,7 @@ mod tests {
         });
         let migrated_manifest = manifest(13, false);
         indexes
-            .bind(1, &migrated_manifest, CreateKind::Block, None)
+            .bind(1, &[], &migrated_manifest, CreateKind::Block, None)
             .unwrap();
         indexes.apply(create(hashes.clone(), 1));
         indexes.unbind(2);
@@ -590,7 +682,9 @@ mod tests {
         let indexes = ManifestIndexes::new(16, 4).unwrap();
         let mut receiver = feed_receiver(&indexes);
         let manifest = manifest(12, false);
-        indexes.bind(1, &manifest, CreateKind::Block, None).unwrap();
+        indexes
+            .bind(1, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
         let hashes = plhs(4, 2, 1337);
         indexes.apply(create(hashes.clone(), 1));
         let snapshot = indexes.feed_snapshot();
@@ -622,7 +716,7 @@ mod tests {
         let indexes = ManifestIndexes::new(16, 4).unwrap();
         let manifest = manifest(1, false);
         indexes
-            .bind(100, &manifest, CreateKind::Block, None)
+            .bind(100, &[], &manifest, CreateKind::Block, None)
             .unwrap();
         assert_eq!(indexes.max_seq_len(), 16);
         let hashes = plhs(4, 3, 1337);
@@ -649,8 +743,12 @@ mod tests {
     fn shared_prefix_lists_both_instances() {
         let indexes = ManifestIndexes::new(16, 4).unwrap();
         let manifest = manifest(2, false);
-        indexes.bind(1, &manifest, CreateKind::Block, None).unwrap();
-        indexes.bind(2, &manifest, CreateKind::Block, None).unwrap();
+        indexes
+            .bind(1, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
+        indexes
+            .bind(2, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
         let hashes = plhs(4, 2, 1337);
         indexes.apply(create(hashes.clone(), 1));
         indexes.apply(create(hashes, 2));
@@ -667,7 +765,9 @@ mod tests {
     fn query_returns_deepest_match() {
         let indexes = ManifestIndexes::new(64, 4).unwrap();
         let manifest = manifest(3, false);
-        indexes.bind(7, &manifest, CreateKind::Block, None).unwrap();
+        indexes
+            .bind(7, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
         // instance 7 holds a 3-deep sequence.
         let hashes = plhs(4, 3, 42);
         indexes.apply(create(hashes.clone(), 7));
@@ -689,7 +789,9 @@ mod tests {
     fn query_miss_returns_none() {
         let indexes = ManifestIndexes::new(16, 4).unwrap();
         let manifest = manifest(4, false);
-        indexes.bind(1, &manifest, CreateKind::Block, None).unwrap();
+        indexes
+            .bind(1, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
         let hashes = plhs(4, 2, 1);
         assert!(indexes.query(manifest.id(), &hashes).is_none());
     }
@@ -698,8 +800,12 @@ mod tests {
     fn query_holders_returns_deepest_hash_and_sorted_ids() {
         let indexes = ManifestIndexes::new(64, 4).unwrap();
         let manifest = manifest(5, false);
-        indexes.bind(9, &manifest, CreateKind::Block, None).unwrap();
-        indexes.bind(2, &manifest, CreateKind::Block, None).unwrap();
+        indexes
+            .bind(9, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
+        indexes
+            .bind(2, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
         let hashes = plhs(4, 3, 42);
         // Two holders of the shared 3-deep sequence; insert ids out of order.
         indexes.apply(create(hashes.clone(), 9));
@@ -728,10 +834,10 @@ mod tests {
         let indexes = ManifestIndexes::new(64, 4).unwrap();
         let bound_manifest = manifest(15, false);
         indexes
-            .bind(1, &bound_manifest, CreateKind::Block, None)
+            .bind(1, &[], &bound_manifest, CreateKind::Block, None)
             .unwrap();
         indexes
-            .bind(2, &bound_manifest, CreateKind::Block, None)
+            .bind(2, &[], &bound_manifest, CreateKind::Block, None)
             .unwrap();
         let hashes = plhs(4, 3, 42);
         indexes.apply(create(hashes.clone(), 1));
@@ -752,12 +858,129 @@ mod tests {
         assert_eq!(indexes.kind(unknown_manifest.id()), None);
     }
 
+    /// Each lane holder of an instance reports the depth of its own lane to
+    /// a router, and a remote lookup names the instance one time. A holder
+    /// that no registration names stays unbound.
+    #[test]
+    fn lane_holders_report_each_lane_and_a_lookup_names_their_instance() {
+        let indexes = ManifestIndexes::new(64, 4).unwrap();
+        let manifest = manifest(17, false);
+        indexes
+            .bind(1, &[11, 12], &manifest, CreateKind::Block, None)
+            .unwrap();
+        let hashes = plhs(4, 3, 42);
+        assert_eq!(
+            indexes.apply(create(hashes.clone(), 11)),
+            ApplyOutcome::Applied
+        );
+        assert_eq!(
+            indexes.apply(create(vec![hashes[0]], 12)),
+            ApplyOutcome::Applied
+        );
+        assert_eq!(
+            indexes.apply(create(hashes.clone(), 13)),
+            ApplyOutcome::Unbound
+        );
+
+        let mut deepest = indexes.deepest_by_holder(manifest.id(), &hashes);
+        deepest.sort_unstable_by_key(|(holder, _)| *holder);
+        assert_eq!(deepest, vec![(11, hashes[2]), (12, hashes[0])]);
+
+        let (hash, holders, kind) = indexes.query_holders(manifest.id(), &hashes).unwrap();
+        assert_eq!(
+            (hash, holders, kind),
+            (hashes[2], vec![1], CreateKind::Block)
+        );
+        let (_, holders, _) = indexes.query_holders(manifest.id(), &hashes[..1]).unwrap();
+        assert_eq!(
+            holders,
+            vec![1],
+            "two lanes of one instance give one holder"
+        );
+    }
+
+    /// A new bind replaces the lane holders of an instance, and an unbind or a
+    /// clear applies to each of them.
+    #[test]
+    fn lane_holders_live_and_die_with_their_instance() {
+        let indexes = ManifestIndexes::new(64, 4).unwrap();
+        let manifest = manifest(18, false);
+        indexes
+            .bind(1, &[11, 12], &manifest, CreateKind::Block, None)
+            .unwrap();
+        let hashes = plhs(4, 2, 7);
+        indexes.apply(create(hashes.clone(), 11));
+        indexes.apply(create(hashes.clone(), 12));
+
+        indexes.clear_instance(1);
+        assert!(indexes.deepest_by_holder(manifest.id(), &hashes).is_empty());
+        assert_eq!(
+            indexes.apply(create(hashes.clone(), 12)),
+            ApplyOutcome::Applied,
+            "a clear keeps the bindings"
+        );
+
+        indexes
+            .bind(1, &[11], &manifest, CreateKind::Block, None)
+            .unwrap();
+        assert!(
+            indexes.deepest_by_holder(manifest.id(), &hashes).is_empty(),
+            "the replaced lane holder leaves the index"
+        );
+        assert_eq!(
+            indexes.apply(create(hashes.clone(), 12)),
+            ApplyOutcome::Unbound
+        );
+        assert_eq!(
+            indexes.apply(create(hashes.clone(), 11)),
+            ApplyOutcome::Applied
+        );
+
+        indexes.unbind(1);
+        assert_eq!(
+            indexes.apply(create(hashes.clone(), 11)),
+            ApplyOutcome::Unbound
+        );
+        assert!(indexes.kind(manifest.id()).is_none());
+    }
+
+    /// A lane holder is not its instance, not a duplicate, and not a holder of
+    /// another instance, so one instance cannot publish for another.
+    #[test]
+    fn a_lane_holder_cannot_shadow_another_holder() {
+        let indexes = ManifestIndexes::new(64, 4).unwrap();
+        let manifest = manifest(19, false);
+        indexes
+            .bind(1, &[11], &manifest, CreateKind::Block, None)
+            .unwrap();
+        for (instance, holders, conflict) in [
+            (2, vec![11], 11),
+            (2, vec![1], 1),
+            (2, vec![2], 2),
+            (2, vec![21, 21], 21),
+        ] {
+            let expected = Err(BindError::LaneHolderConflict { holder: conflict });
+            assert_eq!(indexes.check_lane_holders(instance, &holders), expected);
+            assert_eq!(
+                indexes.bind(instance, &holders, &manifest, CreateKind::Block, None),
+                expected
+            );
+        }
+        indexes
+            .bind(1, &[11, 12], &manifest, CreateKind::Block, None)
+            .unwrap();
+    }
+
     #[test]
     fn remove_prunes_entry_when_last_holder_leaves() {
         let indexes = ManifestIndexes::new(16, 4).unwrap();
         let manifest = manifest(6, false);
-        indexes.bind(1, &manifest, CreateKind::Block, None).unwrap();
-        indexes.bind(2, &manifest, CreateKind::Block, None).unwrap();
+        indexes
+            .bind(1, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
+        indexes
+            .bind(2, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
         let hashes = plhs(4, 1, 5);
         indexes.apply(create(hashes.clone(), 1));
         indexes.apply(create(hashes.clone(), 2));
@@ -782,8 +1005,12 @@ mod tests {
     fn remove_instance_sweeps_all_positions() {
         let indexes = ManifestIndexes::new(16, 4).unwrap();
         let manifest = manifest(7, false);
-        indexes.bind(1, &manifest, CreateKind::Block, None).unwrap();
-        indexes.bind(2, &manifest, CreateKind::Block, None).unwrap();
+        indexes
+            .bind(1, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
+        indexes
+            .bind(2, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
         let hashes = plhs(4, 3, 5);
         indexes.apply(create(hashes.clone(), 1));
         indexes.apply(create(hashes, 2));
@@ -810,7 +1037,9 @@ mod tests {
     fn out_of_range_create_is_dropped() {
         let indexes = ManifestIndexes::new(8, 4).unwrap(); // 2 positions: 0,1
         let manifest = manifest(8, false);
-        indexes.bind(1, &manifest, CreateKind::Block, None).unwrap();
+        indexes
+            .bind(1, &[], &manifest, CreateKind::Block, None)
+            .unwrap();
         let hashes = plhs(4, 4, 9); // positions 0..3
         indexes.apply(create(hashes, 1));
         assert_eq!(indexes.by_position(manifest.id(), 0).entries.len(), 1);
@@ -824,7 +1053,7 @@ mod tests {
         let indexes = ManifestIndexes::new(8, 4).unwrap(); // 2 positions
         let index_manifest = manifest(9, false);
         indexes
-            .bind(1, &index_manifest, CreateKind::Block, Some(8))
+            .bind(1, &[], &index_manifest, CreateKind::Block, Some(8))
             .unwrap();
         assert_eq!(indexes.max_seq_len(), 8);
 
@@ -845,7 +1074,7 @@ mod tests {
 
         // Grow to fit 16 tokens → 4 positions; deeper creates now land.
         indexes
-            .bind(1, &index_manifest, CreateKind::Block, Some(16))
+            .bind(1, &[], &index_manifest, CreateKind::Block, Some(16))
             .unwrap();
         assert_eq!(indexes.max_seq_len(), 16);
         indexes.apply(create(hashes.clone(), 1));
@@ -853,7 +1082,7 @@ mod tests {
 
         // A smaller (or equal) max_seq_len never shrinks capacity.
         indexes
-            .bind(1, &index_manifest, CreateKind::Block, Some(8))
+            .bind(1, &[], &index_manifest, CreateKind::Block, Some(8))
             .unwrap();
         assert_eq!(indexes.max_seq_len(), 16);
 
@@ -861,13 +1090,13 @@ mod tests {
         let empty = ManifestIndexes::new(0, 4).unwrap();
         let empty_manifest = manifest(10, false);
         empty
-            .bind(2, &empty_manifest, CreateKind::Block, None)
+            .bind(2, &[], &empty_manifest, CreateKind::Block, None)
             .unwrap();
         assert_eq!(empty.max_seq_len(), 0);
         empty.apply(create(hashes.clone(), 2));
         assert!(empty.by_position(empty_manifest.id(), 0).entries.is_empty());
         empty
-            .bind(2, &empty_manifest, CreateKind::Block, Some(16))
+            .bind(2, &[], &empty_manifest, CreateKind::Block, Some(16))
             .unwrap();
         assert_eq!(empty.max_seq_len(), 16);
         empty.apply(create(hashes, 2));
@@ -881,10 +1110,10 @@ mod tests {
         let manifest_b = manifest(2, false);
         let hash = plhs(4, 1, 17)[0];
         indexes
-            .bind(10, &manifest_a, CreateKind::Block, None)
+            .bind(10, &[], &manifest_a, CreateKind::Block, None)
             .unwrap();
         indexes
-            .bind(20, &manifest_b, CreateKind::Block, None)
+            .bind(20, &[], &manifest_b, CreateKind::Block, None)
             .unwrap();
         assert_eq!(indexes.apply(create(vec![hash], 10)), ApplyOutcome::Applied);
         assert_eq!(indexes.apply(create(vec![hash], 20)), ApplyOutcome::Applied);
@@ -906,7 +1135,7 @@ mod tests {
         let manifest = manifest(4, false);
         let hash = plhs(4, 1, 21)[0];
         indexes
-            .bind(30, &manifest, CreateKind::Block, None)
+            .bind(30, &[], &manifest, CreateKind::Block, None)
             .unwrap();
         assert_eq!(indexes.apply(create(vec![hash], 30)), ApplyOutcome::Applied);
         assert_eq!(
@@ -923,7 +1152,7 @@ mod tests {
         );
 
         indexes
-            .bind(30, &manifest, CreateKind::Block, None)
+            .bind(30, &[], &manifest, CreateKind::Block, None)
             .unwrap();
         assert_eq!(indexes.apply(create(vec![hash], 30)), ApplyOutcome::Applied);
         assert_eq!(
@@ -937,14 +1166,16 @@ mod tests {
         let indexes = ManifestIndexes::new(32, 4).unwrap();
         let no_capsule = manifest(5, false);
         assert_eq!(
-            indexes.bind(40, &no_capsule, CreateKind::Carrier, None),
+            indexes.bind(40, &[], &no_capsule, CreateKind::Carrier, None),
             Err(BindError::CarrierWithoutBoundaryCapsule)
         );
 
         let capsule = manifest(6, true);
-        indexes.bind(41, &capsule, CreateKind::Block, None).unwrap();
+        indexes
+            .bind(41, &[], &capsule, CreateKind::Block, None)
+            .unwrap();
         assert!(matches!(
-            indexes.bind(42, &capsule, CreateKind::Carrier, None),
+            indexes.bind(42, &[], &capsule, CreateKind::Carrier, None),
             Err(BindError::KindConflict {
                 existing: CreateKind::Block,
                 requested: CreateKind::Carrier,
@@ -954,7 +1185,7 @@ mod tests {
 
         let carrier_manifest = manifest(10, true);
         indexes
-            .bind(43, &carrier_manifest, CreateKind::Carrier, None)
+            .bind(43, &[], &carrier_manifest, CreateKind::Carrier, None)
             .unwrap();
         let hash = plhs(4, 1, 71)[0];
         assert_eq!(
@@ -987,7 +1218,7 @@ mod tests {
             ApplyOutcome::KindMismatch
         );
         indexes
-            .bind(43, &carrier_manifest, CreateKind::Carrier, None)
+            .bind(43, &[], &carrier_manifest, CreateKind::Carrier, None)
             .unwrap();
         assert_eq!(
             indexes.apply(KvbmCacheEvents {
@@ -1003,7 +1234,7 @@ mod tests {
         let indexes = ManifestIndexes::new(32, 4).unwrap();
         let manifest = manifest(7, false);
         indexes
-            .bind(50, &manifest, CreateKind::Block, None)
+            .bind(50, &[], &manifest, CreateKind::Block, None)
             .unwrap();
         let hashes = plhs(4, 3, 44);
         let shallow = hashes[0];
@@ -1054,12 +1285,12 @@ mod tests {
         let manifest_b = manifest(9, false);
         let hash = plhs(4, 1, 51)[0];
         indexes
-            .bind(60, &manifest_a, CreateKind::Block, None)
+            .bind(60, &[], &manifest_a, CreateKind::Block, None)
             .unwrap();
         assert_eq!(indexes.apply(create(vec![hash], 60)), ApplyOutcome::Applied);
 
         indexes
-            .bind(60, &manifest_b, CreateKind::Block, None)
+            .bind(60, &[], &manifest_b, CreateKind::Block, None)
             .unwrap();
         assert!(indexes.query(manifest_a.id(), &[hash]).is_none());
         assert!(indexes.query(manifest_b.id(), &[hash]).is_none());

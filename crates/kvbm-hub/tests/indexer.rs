@@ -215,6 +215,7 @@ async fn required_create_kind_rejects_carrier_and_accepts_block() {
         max_seq_len: Some(MAX_SEQ_LEN),
         manifest: manifest.clone(),
         create_kind: kvbm_logical::events::CreateKind::Carrier,
+        lane_holders: Vec::new(),
     });
 
     let rejected =
@@ -226,6 +227,7 @@ async fn required_create_kind_rejects_carrier_and_accepts_block() {
         max_seq_len: Some(MAX_SEQ_LEN),
         manifest,
         create_kind: kvbm_logical::events::CreateKind::Block,
+        lane_holders: Vec::new(),
     });
     let _registration = test_hub::register_as(&server, InstanceId::new_v4(), &block_registration)
         .await
@@ -272,6 +274,7 @@ async fn two_instances_publish_index_and_query() {
         max_seq_len: Some(MAX_SEQ_LEN),
         manifest,
         create_kind: kvbm_logical::events::CreateKind::Block,
+        lane_holders: Vec::new(),
     });
     let _registration = test_hub::register_as(&server, instance_a, &indexer)
         .await
@@ -410,6 +413,7 @@ async fn carrier_feed_publishes_frames_and_snapshots() {
             max_seq_len: Some(MAX_SEQ_LEN),
             manifest,
             create_kind: kvbm_logical::events::CreateKind::Carrier,
+            lane_holders: Vec::new(),
         }),
     )
     .await
@@ -529,6 +533,7 @@ async fn nats_carrier_feed_publishes_frames_and_snapshots_when_configured() {
             max_seq_len: Some(MAX_SEQ_LEN),
             manifest,
             create_kind: kvbm_logical::events::CreateKind::Carrier,
+            lane_holders: Vec::new(),
         }),
     )
     .await
@@ -577,6 +582,98 @@ async fn nats_carrier_feed_publishes_frames_and_snapshots_when_configured() {
             .manifests
             .iter()
             .any(|entry| entry.manifest == *manifest_id.as_bytes())
+    );
+
+    server.shutdown().await.expect("shutdown");
+}
+
+/// An instance that registers a lane holder for each execution lane publishes
+/// the events of each lane under its lane holder. The carrier feed reports
+/// each lane apart, and a remote lookup names the instance. A registration
+/// that names a holder of another instance is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lane_holders_publish_each_lane_and_a_query_names_the_instance() {
+    let (server, indexes) = start_hub().await;
+    let base = format!("http://{}", server.discovery_addr());
+    let http = reqwest::Client::new();
+    let manifest = carrier_manifest();
+    let manifest_id = manifest.id();
+    let cfg: IndexerConfigResponse =
+        serde_json::from_value(get_json(&http, &base, "/config").await).expect("config");
+
+    let instance = InstanceId::new_v4();
+    let lanes = [InstanceId::new_v4(), InstanceId::new_v4()];
+    let indexer = |instance_lanes: Vec<InstanceId>| {
+        Feature::Indexer(IndexerFeatureConfig {
+            max_seq_len: Some(MAX_SEQ_LEN),
+            manifest: manifest.clone(),
+            create_kind: kvbm_logical::events::CreateKind::Carrier,
+            lane_holders: instance_lanes,
+        })
+    };
+    let _registration = test_hub::register_as(&server, instance, &indexer(lanes.to_vec()))
+        .await
+        .expect("bind an instance with lane holders");
+    assert!(
+        test_hub::register_as(&server, InstanceId::new_v4(), &indexer(vec![lanes[1]]))
+            .await
+            .is_err(),
+        "a lane holder of another instance is refused"
+    );
+
+    let mut event_pub = connect_pub(&cfg.zmq_endpoint);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let hashes = plhs(3, 1337);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        send_batch(
+            &mut event_pub,
+            KvCacheEvents::CarrierCreate(hashes.clone()),
+            lanes[0].as_u128(),
+        )
+        .await;
+        send_batch(
+            &mut event_pub,
+            KvCacheEvents::CarrierCreate(vec![hashes[0]]),
+            lanes[1].as_u128(),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if indexes
+            .indexes()
+            .deepest_by_holder(manifest_id, &hashes)
+            .len()
+            == 2
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out indexing the lane creates"
+        );
+    }
+    let mut deepest = indexes.indexes().deepest_by_holder(manifest_id, &hashes);
+    deepest.sort_unstable_by_key(|(holder, _)| *holder);
+    let mut expected = vec![
+        (lanes[0].as_u128(), hashes[2]),
+        (lanes[1].as_u128(), hashes[0]),
+    ];
+    expected.sort_unstable_by_key(|(holder, _)| *holder);
+    assert_eq!(deepest, expected);
+
+    let resp: Value = http
+        .post(format!("{base}/v1/ext/indexer/query"))
+        .json(&serde_json::json!({ "manifest": manifest_id, "hashes": hashes }))
+        .send()
+        .await
+        .expect("POST query")
+        .json()
+        .await
+        .expect("query json");
+    assert_eq!(resp["hit"]["position"].as_u64(), Some(2));
+    assert_eq!(
+        instances(&resp["hit"]),
+        vec![instance.as_u128().to_string()]
     );
 
     server.shutdown().await.expect("shutdown");
