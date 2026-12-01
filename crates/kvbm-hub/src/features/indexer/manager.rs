@@ -263,19 +263,7 @@ impl IndexerManager {
             .map(|s| s.iter().map(|id| id.as_u128().to_string()).collect())
             .unwrap_or_default();
         instances.sort();
-        let bindings = self
-            .indexes
-            .bindings()
-            .into_iter()
-            .map(
-                |(instance, manifest, create_kind, lane_holders)| protocol::InstanceBinding {
-                    instance: instance.to_string(),
-                    manifest: manifest.to_string(),
-                    create_kind,
-                    lane_holders: lane_holders.iter().map(u128::to_string).collect(),
-                },
-            )
-            .collect();
+        let bindings = self.indexes.bindings();
         InstancesResponse {
             instances,
             bindings,

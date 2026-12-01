@@ -23,7 +23,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
-use super::protocol::{ByPositionResponse, IndexEntry};
+use super::protocol::{ByPositionResponse, IndexEntry, InstanceBinding};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyOutcome {
@@ -42,10 +42,12 @@ pub enum BindError {
         existing: CreateKind,
         requested: CreateKind,
     },
-    #[error(
-        "id {holder} is a lane holder of another instance, or a lane holder is the instance itself or a duplicate"
-    )]
-    LaneHolderConflict { holder: u128 },
+    #[error("id {holder} already publishes the events of instance {owner}")]
+    HeldByAnotherInstance { holder: u128, owner: u128 },
+    #[error("lane holder {holder} is the id of its own instance")]
+    LaneHolderIsInstance { holder: u128 },
+    #[error("lane holder {holder} appears more than one time")]
+    DuplicateLaneHolder { holder: u128 },
 }
 
 #[derive(Clone, Copy)]
@@ -187,21 +189,22 @@ impl ManifestIndexes {
                 requested: kind,
             });
         }
-        let held_by_another = |holder: u128| {
-            bindings
-                .get(&holder)
-                .is_some_and(|binding| binding.owner != instance)
+        let check_free = |holder: u128| match bindings.get(&holder) {
+            Some(binding) if binding.owner != instance => Err(BindError::HeldByAnotherInstance {
+                holder,
+                owner: binding.owner,
+            }),
+            _ => Ok(()),
         };
-        if held_by_another(instance) {
-            return Err(BindError::LaneHolderConflict { holder: instance });
-        }
+        check_free(instance)?;
         for (position, &holder) in lane_holders.iter().enumerate() {
-            if holder == instance
-                || lane_holders[..position].contains(&holder)
-                || held_by_another(holder)
-            {
-                return Err(BindError::LaneHolderConflict { holder });
+            if holder == instance {
+                return Err(BindError::LaneHolderIsInstance { holder });
             }
+            if lane_holders[..position].contains(&holder) {
+                return Err(BindError::DuplicateLaneHolder { holder });
+            }
+            check_free(holder)?;
         }
         Ok(())
     }
@@ -503,24 +506,31 @@ impl ManifestIndexes {
             .unwrap_or(self.initial_max_seq_len)
     }
 
-    /// The manifest, kind, and lane holders of each registered instance,
-    /// sorted by instance.
-    pub(super) fn bindings(&self) -> Vec<(u128, CacheManifestId, CreateKind, Vec<u128>)> {
-        let bindings = self.bindings.read();
-        let mut instances = bindings
-            .iter()
-            .filter(|&(&holder, binding)| binding.owner == holder)
-            .map(|(&instance, &binding)| {
-                let lane_holders = Self::holders_of(&bindings, instance)
-                    .into_iter()
-                    .map(|(holder, _)| holder)
-                    .filter(|&holder| holder != instance)
-                    .collect();
-                (instance, binding.manifest, binding.kind, lane_holders)
-            })
-            .collect::<Vec<_>>();
-        instances.sort_unstable_by_key(|(instance, ..)| *instance);
+    /// The binding of each registered instance, with its sorted lane
+    /// holders, sorted by instance. The lane holders of an instance share its
+    /// manifest and kind.
+    pub(super) fn bindings(&self) -> Vec<InstanceBinding> {
+        let mut instances = std::collections::BTreeMap::<u128, (IndexerBinding, Vec<u128>)>::new();
+        for (&holder, &binding) in self.bindings.read().iter() {
+            let (_, lane_holders) = instances
+                .entry(binding.owner)
+                .or_insert((binding, Vec::new()));
+            if holder != binding.owner {
+                lane_holders.push(holder);
+            }
+        }
         instances
+            .into_iter()
+            .map(|(instance, (binding, mut lane_holders))| {
+                lane_holders.sort_unstable();
+                InstanceBinding {
+                    instance: instance.to_string(),
+                    manifest: binding.manifest.to_string(),
+                    create_kind: binding.kind,
+                    lane_holders: lane_holders.iter().map(u128::to_string).collect(),
+                }
+            })
+            .collect()
     }
 }
 
@@ -936,7 +946,12 @@ mod tests {
         );
         assert_eq!(
             indexes.bindings(),
-            vec![(1, manifest.id(), CreateKind::Block, vec![11, 12])]
+            vec![InstanceBinding {
+                instance: "1".to_string(),
+                manifest: manifest.id().to_string(),
+                create_kind: CreateKind::Block,
+                lane_holders: vec!["11".to_string(), "12".to_string()],
+            }]
         );
     }
 
@@ -994,14 +1009,39 @@ mod tests {
         indexes
             .bind(1, &[11], &manifest, CreateKind::Block, None)
             .unwrap();
-        for (instance, holders, conflict) in [
-            (2, vec![11], 11),
-            (2, vec![1], 1),
-            (2, vec![2], 2),
-            (2, vec![21, 21], 21),
-            (11, vec![], 11),
+        for (instance, holders, error) in [
+            (
+                2,
+                vec![11],
+                BindError::HeldByAnotherInstance {
+                    holder: 11,
+                    owner: 1,
+                },
+            ),
+            (
+                2,
+                vec![1],
+                BindError::HeldByAnotherInstance {
+                    holder: 1,
+                    owner: 1,
+                },
+            ),
+            (2, vec![2], BindError::LaneHolderIsInstance { holder: 2 }),
+            (
+                2,
+                vec![21, 21],
+                BindError::DuplicateLaneHolder { holder: 21 },
+            ),
+            (
+                11,
+                vec![],
+                BindError::HeldByAnotherInstance {
+                    holder: 11,
+                    owner: 1,
+                },
+            ),
         ] {
-            let expected = Err(BindError::LaneHolderConflict { holder: conflict });
+            let expected = Err(error);
             assert_eq!(
                 indexes.check_bind(instance, &holders, &manifest, CreateKind::Block),
                 expected

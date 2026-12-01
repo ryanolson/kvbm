@@ -423,9 +423,10 @@ pub struct IndexerFeatureConfig {
     pub manifest: CacheManifest,
     /// The event kind this publisher emits.
     pub create_kind: CreateKind,
-    /// The holders that publish the events of each execution lane (ADP) of
-    /// this instance, in lane order. Each lane holder publishes under its own
-    /// id, so a router reads the depth of each lane. A remote lookup names
+    /// The holders that publish the events of the execution lanes (ADP) of
+    /// this instance, one for each lane. The hub does not read their order.
+    /// Each lane holder publishes under its own id, so a router reads the
+    /// depth of each lane. A remote lookup names
     /// the instance for a hit of a lane holder. Empty when the instance
     /// publishes all its events under its own id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
