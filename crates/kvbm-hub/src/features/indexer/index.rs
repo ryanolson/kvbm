@@ -7,7 +7,7 @@
 //! (`max_seq_len / block_size`). Block/carrier kind binding and poisoning live
 //! here; Dynamo's index owns PLH storage and holder operations.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
@@ -228,14 +228,17 @@ impl ManifestIndexes {
         let mut bindings = self.bindings.write();
         self.check_bind_in(&bindings, instance, lane_holders, manifest, kind)?;
 
-        let previous = Self::holders_of(&bindings, instance);
-        for (holder, binding) in &previous {
-            let stays = *holder == instance || lane_holders.contains(holder);
-            if !stays || binding.manifest != manifest_id {
-                self.mutate_index(binding.manifest, *holder, CarrierFeedOp::RemoveHolder);
-            }
-            if !stays {
-                bindings.remove(holder);
+        // The lane holders of an instance share its manifest.
+        let previous = Self::manifest_of(&bindings, instance);
+        if let Some(previous) = previous {
+            for holder in Self::holders_of(&bindings, instance) {
+                let stays = holder == instance || lane_holders.contains(&holder);
+                if !stays || previous != manifest_id {
+                    self.mutate_index(previous, holder, CarrierFeedOp::RemoveHolder);
+                }
+                if !stays {
+                    bindings.remove(&holder);
+                }
             }
         }
 
@@ -262,8 +265,8 @@ impl ManifestIndexes {
                 },
             );
         }
-        for (_, binding) in previous {
-            self.drop_unbound_index(&bindings, binding.manifest);
+        if let Some(previous) = previous {
+            self.drop_unbound_index(&bindings, previous);
         }
         Ok(())
     }
@@ -271,36 +274,48 @@ impl ManifestIndexes {
     /// Remove `instance` and its lane holders.
     pub fn unbind(&self, instance: u128) {
         let mut bindings = self.bindings.write();
-        let holders = Self::holders_of(&bindings, instance);
-        for (holder, binding) in &holders {
-            bindings.remove(holder);
-            self.mutate_index(binding.manifest, *holder, CarrierFeedOp::RemoveHolder);
+        let Some(manifest) = Self::manifest_of(&bindings, instance) else {
+            return;
+        };
+        for holder in Self::holders_of(&bindings, instance) {
+            bindings.remove(&holder);
+            self.mutate_index(manifest, holder, CarrierFeedOp::RemoveHolder);
         }
-        for (_, binding) in holders {
-            self.drop_unbound_index(&bindings, binding.manifest);
-        }
+        self.drop_unbound_index(&bindings, manifest);
     }
 
     /// Drop the index entries of `instance` and its lane holders, and keep
     /// their bindings.
     pub fn clear_instance(&self, instance: u128) {
         let bindings = self.bindings.read();
-        for (holder, binding) in Self::holders_of(&bindings, instance) {
-            self.mutate_index(binding.manifest, holder, CarrierFeedOp::RemoveHolder);
+        let Some(manifest) = Self::manifest_of(&bindings, instance) else {
+            return;
+        };
+        for holder in Self::holders_of(&bindings, instance) {
+            self.mutate_index(manifest, holder, CarrierFeedOp::RemoveHolder);
         }
     }
 
-    /// The holders that `instance` owns, itself first.
-    fn holders_of(
+    /// The manifest of a registered `instance`, which its lane holders share.
+    /// `None` when `instance` is not a registered instance.
+    fn manifest_of(
         bindings: &HashMap<u128, IndexerBinding>,
         instance: u128,
-    ) -> Vec<(u128, IndexerBinding)> {
+    ) -> Option<CacheManifestId> {
+        bindings
+            .get(&instance)
+            .filter(|binding| binding.owner == instance)
+            .map(|binding| binding.manifest)
+    }
+
+    /// The holders that `instance` owns, itself first.
+    fn holders_of(bindings: &HashMap<u128, IndexerBinding>, instance: u128) -> Vec<u128> {
         let mut holders = bindings
             .iter()
             .filter(|(_, binding)| binding.owner == instance)
-            .map(|(&holder, &binding)| (holder, binding))
+            .map(|(&holder, _)| holder)
             .collect::<Vec<_>>();
-        holders.sort_unstable_by_key(|&(holder, _)| (holder != instance, holder));
+        holders.sort_unstable_by_key(|&holder| (holder != instance, holder));
         holders
     }
 
@@ -510,7 +525,7 @@ impl ManifestIndexes {
     /// holders, sorted by instance. The lane holders of an instance share its
     /// manifest and kind.
     pub(super) fn bindings(&self) -> Vec<InstanceBinding> {
-        let mut instances = std::collections::BTreeMap::<u128, (IndexerBinding, Vec<u128>)>::new();
+        let mut instances = BTreeMap::<u128, (IndexerBinding, Vec<u128>)>::new();
         for (&holder, &binding) in self.bindings.read().iter() {
             let (_, lane_holders) = instances
                 .entry(binding.owner)
@@ -535,16 +550,14 @@ impl ManifestIndexes {
 }
 
 /// The sorted instances that own `holders`. A lane holder names its
-/// instance, and the instance appears one time.
+/// instance, and the instance appears one time. The index holds only bound
+/// holders, because an unbind removes the entries of each holder under the
+/// write lock of the bindings.
 fn owners_of(bindings: &HashMap<u128, IndexerBinding>, holders: Vec<u128>) -> Vec<u128> {
     holders
         .into_iter()
-        .map(|holder| {
-            bindings
-                .get(&holder)
-                .map_or(holder, |binding| binding.owner)
-        })
-        .collect::<std::collections::BTreeSet<_>>()
+        .filter_map(|holder| bindings.get(&holder).map(|binding| binding.owner))
+        .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
 }
