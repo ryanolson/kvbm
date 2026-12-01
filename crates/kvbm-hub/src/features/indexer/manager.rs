@@ -268,10 +268,11 @@ impl IndexerManager {
             .bindings()
             .into_iter()
             .map(
-                |(instance, manifest, create_kind)| protocol::InstanceBinding {
+                |(instance, manifest, create_kind, lane_holders)| protocol::InstanceBinding {
                     instance: instance.to_string(),
                     manifest: manifest.to_string(),
                     create_kind,
+                    lane_holders: lane_holders.iter().map(u128::to_string).collect(),
                 },
             )
             .collect();
@@ -509,10 +510,12 @@ impl Extension for IndexerManager {
             )));
         }
         self.indexes
-            .check_bind(&cfg.manifest, cfg.create_kind)
-            .map_err(|error| Rejection::bad_request(format!("indexer binding: {error}")))?;
-        self.indexes
-            .check_lane_holders(txn.owner.as_u128(), &lane_holder_ids(&cfg))
+            .check_bind(
+                txn.owner.as_u128(),
+                &lane_holder_ids(&cfg),
+                &cfg.manifest,
+                cfg.create_kind,
+            )
             .map_err(|error| Rejection::bad_request(format!("indexer binding: {error}")))?;
         tracing::debug!(
             instance = %txn.owner,

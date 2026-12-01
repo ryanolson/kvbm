@@ -43,7 +43,7 @@ pub enum BindError {
         requested: CreateKind,
     },
     #[error(
-        "lane holder {holder} is the instance itself, a duplicate, or a holder of another instance"
+        "id {holder} is a lane holder of another instance, or a lane holder is the instance itself or a duplicate"
     )]
     LaneHolderConflict { holder: u128 },
 }
@@ -141,7 +141,34 @@ impl ManifestIndexes {
     }
 
     /// The checks of [`Self::bind`], with no change to any binding.
-    pub fn check_bind(&self, manifest: &CacheManifest, kind: CreateKind) -> Result<(), BindError> {
+    pub fn check_bind(
+        &self,
+        instance: u128,
+        lane_holders: &[u128],
+        manifest: &CacheManifest,
+        kind: CreateKind,
+    ) -> Result<(), BindError> {
+        self.check_bind_in(
+            &self.bindings.read(),
+            instance,
+            lane_holders,
+            manifest,
+            kind,
+        )
+    }
+
+    /// A carrier manifest has a boundary capsule, and a manifest keeps one
+    /// kind. The instance is not a lane holder of another instance. A lane
+    /// holder is not the instance, appears one time, and is not a holder of
+    /// another instance.
+    fn check_bind_in(
+        &self,
+        bindings: &HashMap<u128, IndexerBinding>,
+        instance: u128,
+        lane_holders: &[u128],
+        manifest: &CacheManifest,
+        kind: CreateKind,
+    ) -> Result<(), BindError> {
         if kind == CreateKind::Carrier
             && !manifest
                 .resources()
@@ -160,31 +187,18 @@ impl ManifestIndexes {
                 requested: kind,
             });
         }
-        Ok(())
-    }
-
-    /// The checks of the lane holders of [`Self::bind`], with no change to
-    /// any binding. A lane holder is not the instance, appears one time, and
-    /// is not a holder of another instance.
-    pub fn check_lane_holders(
-        &self,
-        instance: u128,
-        lane_holders: &[u128],
-    ) -> Result<(), BindError> {
-        Self::check_lane_holders_in(&self.bindings.read(), instance, lane_holders)
-    }
-
-    fn check_lane_holders_in(
-        bindings: &HashMap<u128, IndexerBinding>,
-        instance: u128,
-        lane_holders: &[u128],
-    ) -> Result<(), BindError> {
+        let held_by_another = |holder: u128| {
+            bindings
+                .get(&holder)
+                .is_some_and(|binding| binding.owner != instance)
+        };
+        if held_by_another(instance) {
+            return Err(BindError::LaneHolderConflict { holder: instance });
+        }
         for (position, &holder) in lane_holders.iter().enumerate() {
             if holder == instance
                 || lane_holders[..position].contains(&holder)
-                || bindings
-                    .get(&holder)
-                    .is_some_and(|binding| binding.owner != instance)
+                || held_by_another(holder)
             {
                 return Err(BindError::LaneHolderConflict { holder });
             }
@@ -209,8 +223,7 @@ impl ManifestIndexes {
     ) -> Result<(), BindError> {
         let manifest_id = manifest.id();
         let mut bindings = self.bindings.write();
-        self.check_bind(manifest, kind)?;
-        Self::check_lane_holders_in(&bindings, instance, lane_holders)?;
+        self.check_bind_in(&bindings, instance, lane_holders, manifest, kind)?;
 
         let previous = Self::holders_of(&bindings, instance);
         for (holder, binding) in &previous {
@@ -425,18 +438,10 @@ impl ManifestIndexes {
     ) -> Option<(SequenceHash, Vec<u128>, CreateKind)> {
         let bindings = self.bindings.read();
         let index = self.indexes.get(&manifest)?;
-        index.index.deepest(hashes).map(|hit| {
-            let owners = hit
-                .holders
-                .into_iter()
-                .map(|holder| {
-                    bindings
-                        .get(&holder)
-                        .map_or(holder, |binding| binding.owner)
-                })
-                .collect::<std::collections::BTreeSet<_>>();
-            (hit.hash, owners.into_iter().collect(), index.kind)
-        })
+        index
+            .index
+            .deepest(hashes)
+            .map(|hit| (hit.hash, owners_of(&bindings, hit.holders), index.kind))
     }
 
     /// Kind of a manifest that has at least one binding or applied event; None if unknown.
@@ -467,7 +472,10 @@ impl ManifestIndexes {
             .map(|(hash, holders, _)| entry_of_ids(hash, holders))
     }
 
+    /// The entries at `position`. Like [`Self::query`], each entry names the
+    /// instances that own its holders.
     pub fn by_position(&self, manifest: CacheManifestId, position: usize) -> ByPositionResponse {
+        let bindings = self.bindings.read();
         let Some(index) = self.indexes.get(&manifest) else {
             return ByPositionResponse {
                 position,
@@ -478,7 +486,7 @@ impl ManifestIndexes {
             .index
             .entries_at(position as u64)
             .into_iter()
-            .map(|hit| entry_of_ids(hit.hash, hit.holders))
+            .map(|hit| entry_of_ids(hit.hash, owners_of(&bindings, hit.holders)))
             .collect();
         ByPositionResponse { position, entries }
     }
@@ -495,16 +503,40 @@ impl ManifestIndexes {
             .unwrap_or(self.initial_max_seq_len)
     }
 
-    pub(super) fn bindings(&self) -> Vec<(u128, CacheManifestId, CreateKind)> {
-        let mut bindings = self
-            .bindings
-            .read()
+    /// The manifest, kind, and lane holders of each registered instance,
+    /// sorted by instance.
+    pub(super) fn bindings(&self) -> Vec<(u128, CacheManifestId, CreateKind, Vec<u128>)> {
+        let bindings = self.bindings.read();
+        let mut instances = bindings
             .iter()
-            .map(|(&instance, binding)| (instance, binding.manifest, binding.kind))
+            .filter(|&(&holder, binding)| binding.owner == holder)
+            .map(|(&instance, &binding)| {
+                let lane_holders = Self::holders_of(&bindings, instance)
+                    .into_iter()
+                    .map(|(holder, _)| holder)
+                    .filter(|&holder| holder != instance)
+                    .collect();
+                (instance, binding.manifest, binding.kind, lane_holders)
+            })
             .collect::<Vec<_>>();
-        bindings.sort_unstable_by_key(|(instance, _, _)| *instance);
-        bindings
+        instances.sort_unstable_by_key(|(instance, ..)| *instance);
+        instances
     }
+}
+
+/// The sorted instances that own `holders`. A lane holder names its
+/// instance, and the instance appears one time.
+fn owners_of(bindings: &HashMap<u128, IndexerBinding>, holders: Vec<u128>) -> Vec<u128> {
+    holders
+        .into_iter()
+        .map(|holder| {
+            bindings
+                .get(&holder)
+                .map_or(holder, |binding| binding.owner)
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn feed_kind(kind: CreateKind) -> FeedKind {
@@ -897,6 +929,15 @@ mod tests {
             vec![1],
             "two lanes of one instance give one holder"
         );
+        assert_eq!(
+            indexes.by_position(manifest.id(), 0).entries[0].instances,
+            vec!["1".to_string()],
+            "a dump names the instance of each lane, like a lookup"
+        );
+        assert_eq!(
+            indexes.bindings(),
+            vec![(1, manifest.id(), CreateKind::Block, vec![11, 12])]
+        );
     }
 
     /// A new bind replaces the lane holders of an instance, and an unbind or a
@@ -958,9 +999,13 @@ mod tests {
             (2, vec![1], 1),
             (2, vec![2], 2),
             (2, vec![21, 21], 21),
+            (11, vec![], 11),
         ] {
             let expected = Err(BindError::LaneHolderConflict { holder: conflict });
-            assert_eq!(indexes.check_lane_holders(instance, &holders), expected);
+            assert_eq!(
+                indexes.check_bind(instance, &holders, &manifest, CreateKind::Block),
+                expected
+            );
             assert_eq!(
                 indexes.bind(instance, &holders, &manifest, CreateKind::Block, None),
                 expected
