@@ -661,6 +661,38 @@ async fn lane_holders_publish_each_lane_and_a_query_names_the_instance() {
     expected.sort_unstable_by_key(|(holder, _)| *holder);
     assert_eq!(deepest, expected);
 
+    // A router reads the depth of each lane from the carrier feed.
+    let snapshot = decode_snapshot(
+        &http
+            .get(format!("{base}/v1/ext/indexer/feed/snapshot"))
+            .send()
+            .await
+            .expect("GET feed snapshot")
+            .bytes()
+            .await
+            .expect("read feed snapshot"),
+    )
+    .expect("decode feed snapshot");
+    let mut holders = snapshot
+        .manifests
+        .into_iter()
+        .find(|entry| entry.manifest == *manifest_id.as_bytes())
+        .expect("carrier manifest in snapshot")
+        .holders;
+    holders.sort_unstable_by_key(|holder| holder.holder);
+    let mut expected = vec![
+        dynamo_kv_router::carrier_feed::HolderSnapshot {
+            holder: lanes[0].as_u128(),
+            hashes: hashes.clone(),
+        },
+        dynamo_kv_router::carrier_feed::HolderSnapshot {
+            holder: lanes[1].as_u128(),
+            hashes: vec![hashes[0]],
+        },
+    ];
+    expected.sort_unstable_by_key(|holder| holder.holder);
+    assert_eq!(holders, expected, "the feed reports each lane apart");
+
     let resp: Value = http
         .post(format!("{base}/v1/ext/indexer/query"))
         .json(&serde_json::json!({ "manifest": manifest_id, "hashes": hashes }))
