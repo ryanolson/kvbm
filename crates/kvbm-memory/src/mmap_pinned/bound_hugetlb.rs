@@ -195,28 +195,71 @@ fn failed_population_discards_mapping_before_fallback() {
 }
 
 #[test]
-fn unsupported_population_fails_required_without_a_touch() {
+fn unsupported_population_fails_required_or_falls_back_before_a_touch() {
     let mut fixture = Fixture::new(2);
     fixture.populate_failure = Some((0, libc::EINVAL));
     let err = fixture
         .allocate(HugepageMode::Required)
         .unwrap_err()
         .to_string();
+    assert!(err.contains("MADV_POPULATE_WRITE"), "{err}");
+    assert!(err.contains("node 2"), "{err}");
+    assert!(err.contains("Linux 5.14 or later"), "{err}");
+
+    let mut expected = vec![
+        Op::Map(EXPLICIT, 2 * PAGE),
+        Op::Bind(EXPLICIT, NODE),
+        Op::Populate {
+            len: 2 * PAGE,
+            populated: 0,
+        },
+        Op::Unmap(EXPLICIT),
+    ];
+    assert_eq!(*fixture.trace.borrow(), expected);
+
+    fixture.trace.borrow_mut().clear();
+    assert_eq!(
+        fixture.allocate(HugepageMode::BestEffort).unwrap(),
+        HugepageTier::Thp
+    );
+    expected.extend(anon_trace(HugepageTier::Thp));
+    assert_eq!(*fixture.trace.borrow(), expected);
+}
+
+#[test]
+fn linux_population_faults_in_the_full_range_or_returns_an_error() {
+    let page = system_page_size();
+    let mut os = LinuxSlabOs;
+
+    // The null range is unmapped. A zero address also skips munmap in Drop.
+    let unmapped = MmapGuard { ptr: 0, len: page };
+    let err = os.populate(&unmapped).unwrap_err();
     assert!(
-        err.contains("MADV_POPULATE_WRITE") && err.contains("node 2"),
+        matches!(err.raw_os_error(), Some(libc::ENOMEM | libc::EINVAL)),
         "{err}"
     );
-    assert_eq!(
-        *fixture.trace.borrow(),
-        [
-            Op::Map(EXPLICIT, 2 * PAGE),
-            Op::Bind(EXPLICIT, NODE),
-            Op::Populate {
-                len: 2 * PAGE,
-                populated: 0
-            },
-            Op::Unmap(EXPLICIT),
-        ]
+
+    let mapping = mmap_anon(2 * page).unwrap();
+    let addr = mapping.ptr as *mut libc::c_void;
+    // Linux accepts a zero-length madvise as a probe for the advice.
+    if unsafe { libc::madvise(addr, 0, libc::MADV_POPULATE_WRITE) } != 0 {
+        assert_eq!(
+            os.populate(&mapping).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        return;
+    }
+
+    os.populate(&mapping).unwrap();
+    // Only the last page rejects writable population. A shortened range
+    // would succeed even on hosts that back the mapping with THP.
+    let tail = (mapping.ptr + page) as *mut libc::c_void;
+    let status = unsafe { libc::mprotect(tail, page, libc::PROT_READ) };
+    assert_eq!(status, 0, "{}", io::Error::last_os_error());
+    let err = os.populate(&mapping).unwrap_err();
+    assert!(
+        matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EFAULT)),
+        "{err}"
     );
 }
 

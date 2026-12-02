@@ -75,11 +75,12 @@
 //! placement and the allocation skips the node check and bind.
 //!
 //! After mapping and binding, `MADV_POPULATE_WRITE` faults in the full
-//! explicit range. The free-page snapshot can go stale between the check
-//! and population. If population fails or the kernel rejects the advice,
-//! the allocator unmaps the entire range, including any pages already
-//! populated. BestEffort tries THP, then plain anonymous pages. Required
-//! returns the cause. Disabled uses plain anonymous pages.
+//! explicit range. Linux added this advice in 5.14. The free-page snapshot
+//! can go stale between the check and population. If population fails or
+//! the kernel rejects the advice, the allocator unmaps the entire range,
+//! including any pages already populated. BestEffort tries THP, then
+//! plain anonymous pages. Required returns the cause. Disabled uses plain
+//! anonymous pages.
 //!
 //! Anonymous mappings are bound when a node is set, then faulted in by
 //! first touch. Both paths register the finished range with CUDA.
@@ -327,6 +328,9 @@ impl MmappedPinnedStorage {
                     let policy = bind_slab(os, &mapping, node)?;
                     match os.populate(&mapping) {
                         Ok(()) => return register(mapping, explicit, policy),
+                        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => format!(
+                            "MADV_POPULATE_WRITE: {error}. Explicit huge pages require kernel support for this advice (Linux 5.14 or later)"
+                        ),
                         Err(error) => format!("MADV_POPULATE_WRITE: {error}"),
                     }
                 }
@@ -343,18 +347,23 @@ impl MmappedPinnedStorage {
                 )));
             }
 
-            tracing::info!(
-                "explicit MAP_HUGETLB unavailable for {size} bytes ({error}); trying THP"
-            );
-            match os.map(anon_len, HugepageTier::Thp) {
+            let (mapping, tier) = match os.map(anon_len, HugepageTier::Thp) {
                 Ok(mapping) => (mapping, HugepageTier::Thp),
-                Err(error) => {
+                Err(thp_error) => {
                     tracing::info!(
-                        "THP path failed for {size} bytes ({error}); falling back to plain anon"
+                        "THP path failed for {size} bytes ({thp_error}); falling back to plain anon"
                     );
                     (os.map(anon_len, HugepageTier::None)?, HugepageTier::None)
                 }
-            }
+            };
+            tracing::info!(
+                size,
+                ?node,
+                ?tier,
+                reason = %error,
+                "selected a fallback tier after explicit MAP_HUGETLB failed"
+            );
+            (mapping, tier)
         };
 
         let policy = bind_slab(os, &mapping, node)?;
