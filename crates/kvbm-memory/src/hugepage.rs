@@ -115,8 +115,7 @@ impl std::fmt::Display for ThpMode {
 impl HugepageInfo {
     /// Read the host's hugepage state from `/proc` and `/sys`. Never fails.
     pub fn discover() -> Self {
-        let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let default_size_bytes = parse_hugepagesize(&meminfo).unwrap_or(0);
+        let default_size_bytes = read_default_hugepage_size();
 
         let thp_enabled = match fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled") {
             Ok(s) => parse_thp_enabled(&s),
@@ -146,12 +145,23 @@ impl HugepageInfo {
 
     /// Bytes configured for the given page size on the given NUMA node.
     pub fn capacity_bytes_on_node(&self, node: NumaNode, page_size: usize) -> u64 {
-        self.per_node
-            .iter()
-            .find(|n| n.node == node)
-            .and_then(|n| n.pools.iter().find(|p| p.page_size_bytes == page_size))
+        self.pool_on_node(node, page_size)
             .map(HugepagePool::capacity_bytes)
             .unwrap_or(0)
+    }
+
+    pub(crate) fn free_bytes_on_node(&self, node: NumaNode, page_size: usize) -> Option<u64> {
+        self.pool_on_node(node, page_size)
+            .map(HugepagePool::free_bytes)
+    }
+
+    fn pool_on_node(&self, node: NumaNode, page_size: usize) -> Option<&HugepagePool> {
+        self.per_node
+            .iter()
+            .find(|n| n.node == node)?
+            .pools
+            .iter()
+            .find(|p| p.page_size_bytes == page_size)
     }
 }
 
@@ -201,6 +211,13 @@ impl std::fmt::Display for HugepageInfo {
         }
         Ok(())
     }
+}
+
+pub(crate) fn read_default_hugepage_size() -> usize {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|meminfo| parse_hugepagesize(&meminfo))
+        .unwrap_or(0)
 }
 
 /// Parse `Hugepagesize:` out of `/proc/meminfo`. Returns bytes.

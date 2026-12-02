@@ -377,15 +377,13 @@ impl NumaWorkerPool {
 
     /// Allocate one [`MmappedPinnedStorage`] slab on the given NUMA node.
     ///
-    /// If `opt.numa_node` is `None`, the allocation runs on the calling
-    /// thread without a NUMA worker, without thread pinning, and without
-    /// `mbind`. The OS places the pages. The first-touch and the
-    /// `cuMemHostRegister` still occur.
+    /// With no target node, the caller's thread allocates and the OS places
+    /// the pages. With a target node, a one-shot worker pins to that node
+    /// and binds the mapping there.
     ///
-    /// Spawns a one-shot worker thread pinned to `opt.numa_node` (via
-    /// [`pin_thread_to_numa_node`]) and runs the full mmap → mbind →
-    /// first-touch → `cuMemHostRegister` pipeline there, so first-touch
-    /// pages land on the right node. Returns the wrapped slab.
+    /// [`MmappedPinnedStorage::allocate`] populates explicit huge pages
+    /// through the kernel and faults in anonymous pages by first touch.
+    /// It registers the finished mapping with CUDA.
     ///
     /// Why one-shot instead of reusing persistent workers like
     /// [`Self::allocate_pinned_for_gpu`]: the host-memory pool allocates

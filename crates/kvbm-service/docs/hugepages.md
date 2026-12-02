@@ -23,15 +23,18 @@ tries to land hugepages. The actual outcome is recorded per slab as
 `HugepageTier` and surfaced in `/v1/pool` and the
 `kvbm_service_pool_bytes_total{node, tier}` gauge.
 
-| mode          | tier ladder per slab                                          | failure mode                               |
-|---------------|---------------------------------------------------------------|--------------------------------------------|
-| `Disabled`    | `mmap(MAP_PRIVATE \| MAP_ANON)`                               | only on raw allocation failure             |
-| `BestEffort`  | `MAP_HUGETLB` → anon + `MADV_HUGEPAGE` → plain anon           | only if all three fail                     |
-| `Required`    | `MAP_HUGETLB` only                                            | service refuses to start on shortfall      |
+| Mode | Allocation order | If explicit pages are unavailable |
+|------|------------------|-----------------------------------|
+| `Disabled` | Plain anonymous pages | Uses plain anonymous pages |
+| `BestEffort` | Explicit huge pages → THP → plain anonymous pages | Reports the cause and the fallback tier in the service log |
+| `Required` | Explicit huge pages only | Returns an error with the cause |
 
-`BestEffort` is the default because it keeps the service bootable while still
-making the perf cliff visible — operators see `tier=thp` or `tier=none` in
-`/v1/pool` instead of a silent fallback.
+For a slab bound to a node, the allocator checks that the node has enough
+free huge pages for the rounded length. After binding, it populates the full
+range with `MADV_POPULATE_WRITE`. Explicit huge pages need support for this
+operation, which Linux added in 5.14. If population fails, the allocator
+releases the mapping. In BestEffort mode, `/v1/pool` shows `tier=thp` or
+`tier=none` when the slab uses a fallback.
 
 ## Reserve hugepages on the host
 
@@ -150,7 +153,7 @@ The service surfaces what it actually got in two places.
 
 `hugepage_tier` is one of:
 
-- `{"Explicit": {"page_size": 2097152}}` — `MAP_HUGETLB` succeeded.
+- `{"Explicit": {"page_size": 2097152}}` — the explicit hugepage mapping was fully populated.
 - `"Thp"` — fell back to `madvise(MADV_HUGEPAGE)`; kernel may or may not
   have actually promoted the pages.
 - `"None"` — plain anon mmap; no hugepage backing.
@@ -176,18 +179,15 @@ tier; misconfiguration triggers WARNs:
 
 ## Troubleshooting
 
-`tier=None` everywhere with `BestEffort`:
-- `cat /proc/meminfo | grep Huge` → `HugePages_Total: 0`. Reserve hugepages
-  (see above) and restart.
+For a BestEffort fallback or an `explicit hugetlb required but unavailable`
+error, check the cause in the service log:
 
-`tier=Thp` only:
-- The hugetlb pool is exhausted or not reserved on the right node. Check
-  `/sys/devices/system/node/nodeX/hugepages/hugepages-2048kB/free_hugepages`
-  for each host-memory node.
-
-Service fails to start with `hugepages required but unavailable`:
-- `hugepage_mode = Required` plus insufficient pool. Either reserve more
-  pages, or relax to `BestEffort` if a perf cliff is acceptable.
+- For a missing or short node pool, check
+  `/sys/devices/system/node/nodeX/hugepages/hugepages-2048kB/free_hugepages`.
+  Compare the free pages on that node with the rounded slab size.
+- If the kernel rejects `MADV_POPULATE_WRITE` with `EINVAL`, check whether
+  the kernel supports the advice. Use a kernel that supports it for
+  Required mode, or select BestEffort to allow fallback.
 
 `/v1/pool` returns 503:
 - The service was started via `KvbmService::start` or

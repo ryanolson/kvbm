@@ -207,3 +207,14 @@ Test two payloads with the same hash in one resource, then the same hash in two
 resources with distinct registries. The first must return the existing primary;
 the second must return each resource's own block.
 [Resource identity tests](../crates/kvbm-logical/src/manager/tests/loop_resource.rs)
+
+## Populate explicit huge pages before accessing them
+
+Check free pages on the bound node against the rounded mapping length.
+Another process can take pages after that check. Populate the full range
+with a fallible kernel call after binding. If it fails, unmap the whole
+range before falling back or returning an error.
+
+Test a pool that passes the check, then fail population after one page.
+Verify that the allocator discards the mapping before it touches fallback
+pages. [Bound hugepage tests](../crates/kvbm-memory/src/mmap_pinned/bound_hugetlb.rs)

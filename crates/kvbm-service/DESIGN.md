@@ -122,11 +122,15 @@ Delivered:
   - Folded into `Resources::Display`.
 
 - **Allocator (`kvbm-memory::mmap_pinned`)**
-  - `MmappedPinnedStorage`: `mmap(MAP_PRIVATE|MAP_ANON [|MAP_HUGETLB
-    |MAP_HUGE_<size>])` → `mbind(MPOL_BIND, MPOL_MF_STRICT)` →
-    parallel first-touch → `cuMemHostRegister(DEVICEMAP)`.
-  - `HugepageMode::{Disabled, BestEffort, Required}` with tier ladder:
-    explicit hugetlb → THP (`madvise(MADV_HUGEPAGE)`) → plain anon.
+  - `MmappedPinnedStorage` checks the bound node's free huge pages
+    against the rounded length before mapping explicit pages. After
+    `mbind(MPOL_BIND, MPOL_MF_STRICT)`, it populates the full range with
+    `MADV_POPULATE_WRITE` (Linux 5.14 or later). A failed population drops
+    the mapping. Anonymous pages use first touch after binding. The
+    allocator then calls `cuMemHostRegister(DEVICEMAP)`.
+  - Disabled uses plain anonymous pages. BestEffort tries explicit pages,
+    THP, and then plain anonymous pages. Required returns an error if
+    explicit pages are unavailable.
   - Generic `MAP_HUGE_*` encoding via `log2(page_size) <<
     MAP_HUGE_SHIFT` — covers x86 2 MiB / 1 GiB and Grace 64K-page-
     kernel's 512 MiB.
