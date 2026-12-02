@@ -468,19 +468,22 @@ pub struct GpuInfo {
 /// sysfs nor NVML succeed.
 fn enumerate_cuda_gpus() -> Vec<GpuInfo> {
     enumerate_cuda_gpus_with(
-        || {
-            ensure_cuda_driver_initialized()?;
-            cuda_device::get_count().ok()
-        },
+        ensure_cuda_driver_initialized,
+        || cuda_device::get_count().ok(),
         get_pci_bus_address_from_cuda,
     )
 }
 
 fn enumerate_cuda_gpus_with(
+    initialize_driver: impl FnOnce() -> Option<()>,
     device_count: impl FnOnce() -> Option<i32>,
     pci_address: impl Fn(u32) -> Option<String>,
 ) -> Vec<GpuInfo> {
-    let Some(count) = device_count() else {
+    let query_count = || {
+        initialize_driver()?;
+        device_count()
+    };
+    let Some(count) = query_count() else {
         return Vec::new();
     };
 
@@ -685,11 +688,50 @@ fn compute_cpu_slices_by_pci() -> HashMap<String, Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn cuda_fallback_initializes_driver_before_counting_devices() {
+        let initialized = Cell::new(false);
+        let gpus = enumerate_cuda_gpus_with(
+            || {
+                initialized.set(true);
+                Some(())
+            },
+            || {
+                assert!(
+                    initialized.get(),
+                    "device count ran before driver initialization"
+                );
+                Some(1)
+            },
+            |ordinal| {
+                assert_eq!(ordinal, 0);
+                Some("ffff:ff:ff.0".to_string())
+            },
+        );
+
+        assert_eq!(gpus.len(), 1);
+    }
+
+    #[test]
+    fn cuda_fallback_skips_driver_queries_when_initialization_fails() {
+        let gpus = enumerate_cuda_gpus_with(
+            || None,
+            || panic!("device count ran after failed driver initialization"),
+            |_| panic!("CUDA device inspection must not run"),
+        );
+
+        assert!(gpus.is_empty());
+    }
 
     #[test]
     fn unavailable_cuda_device_count_skips_pci_lookups() {
-        let gpus =
-            enumerate_cuda_gpus_with(|| None, |_| panic!("CUDA device inspection must not run"));
+        let gpus = enumerate_cuda_gpus_with(
+            || Some(()),
+            || None,
+            |_| panic!("CUDA device inspection must not run"),
+        );
 
         assert!(gpus.is_empty());
     }
