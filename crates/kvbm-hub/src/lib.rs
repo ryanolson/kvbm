@@ -95,6 +95,7 @@ pub use protocol::{
     RuntimeConfigSummary, VllmHttpEndpoint,
 };
 pub use server::{HubServer, HubServerBuilder};
+pub use velo_hub;
 
 /// Shorthand for [`HubClientBuilder::new`].
 pub fn create_client_builder() -> HubClientBuilder {
