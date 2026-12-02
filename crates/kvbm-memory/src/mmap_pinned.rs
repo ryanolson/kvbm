@@ -512,9 +512,8 @@ pub fn allocate_pinned_host(size: usize, device_id: u32) -> Result<MmappedPinned
             "zero-sized allocations are not supported".into(),
         ));
     }
-    // Create the context first: the device's node is read through the CUDA
-    // driver, which answers only after it is initialized. This also fails
-    // fast when the device is missing.
+    // Get the context needed for host registration. Fail early if the device
+    // is unavailable, before looking up its NUMA placement.
     let ctx = crate::device::cuda_context(device_id)?;
     let requested = crate::numa::get_device_numa_node(device_id);
     let decision = decide_placement(
