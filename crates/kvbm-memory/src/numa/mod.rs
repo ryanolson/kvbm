@@ -467,23 +467,19 @@ pub struct GpuInfo {
 /// `CUDA_VISIBLE_DEVICES`). Used as a last-ditch fallback when neither
 /// sysfs nor NVML succeed.
 fn enumerate_cuda_gpus() -> Vec<GpuInfo> {
-    // SAFETY: The probe only loads the CUDA driver and checks its symbols.
-    let driver_present = unsafe { cuda_sys::is_culib_present() };
     enumerate_cuda_gpus_with(
-        driver_present,
-        || cuda_device::get_count().ok(),
+        || {
+            ensure_cuda_driver_initialized()?;
+            cuda_device::get_count().ok()
+        },
         get_pci_bus_address_from_cuda,
     )
 }
 
 fn enumerate_cuda_gpus_with(
-    driver_present: bool,
     device_count: impl FnOnce() -> Option<i32>,
     pci_address: impl Fn(u32) -> Option<String>,
 ) -> Vec<GpuInfo> {
-    if !driver_present {
-        return Vec::new();
-    }
     let Some(count) = device_count() else {
         return Vec::new();
     };
@@ -691,12 +687,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_cuda_driver_skips_fallback_calls() {
-        let gpus = enumerate_cuda_gpus_with(
-            false,
-            || panic!("CUDA device count must not run"),
-            |_| panic!("CUDA device inspection must not run"),
-        );
+    fn unavailable_cuda_device_count_skips_pci_lookups() {
+        let gpus =
+            enumerate_cuda_gpus_with(|| None, |_| panic!("CUDA device inspection must not run"));
 
         assert!(gpus.is_empty());
     }
