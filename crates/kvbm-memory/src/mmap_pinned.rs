@@ -67,20 +67,22 @@
 //! When both are denied (as Docker's default seccomp profile does), the
 //! driver skips its own call and registration succeeds.
 //!
-//! # Pipeline
+//! # Placement in `MmappedPinnedStorage::allocate`
 //!
-//! For an allocation with a target node, the caller's thread should already
-//! be pinned to a CPU in the cpulist of that node for correct first-touch:
+//! Pin the caller's thread to a CPU on the target node before allocating.
+//! For explicit huge pages, the rounded length must fit the node's free
+//! pool at the requested page size. Without a target node, the OS selects
+//! placement and the allocation skips the node check and bind.
 //!
-//! 1. `mmap(NULL, len, RW, MAP_PRIVATE | MAP_ANON [| MAP_HUGETLB|MAP_HUGE_2MB])`
-//!    — try explicit hugetlb, fall back per [`HugepageMode`].
-//! 2. `mbind(addr, len, MPOL_BIND, nodemask({target}), …, MPOL_MF_STRICT)`
-//!    — belt-and-suspenders against the kernel migrating away from the
-//!    target node, even after first-touch lands the page locally. An
-//!    allocation without a target node skips this step, and the OS places
-//!    the pages ([`NumaPlacementPolicy::OsDefault`]).
-//! 3. First-touch one byte per (huge)page from the calling thread.
-//! 4. `cuMemHostRegister(ptr, len, DEVICEMAP)` to pin + map to CUDA.
+//! After mapping and binding, `MADV_POPULATE_WRITE` faults in the full
+//! explicit range. The free-page snapshot can go stale between the check
+//! and population. If population fails or the kernel rejects the advice,
+//! the allocator unmaps the entire range, including any pages already
+//! populated. BestEffort tries THP, then plain anonymous pages. Required
+//! returns the cause. Disabled uses plain anonymous pages.
+//!
+//! Anonymous mappings are bound when a node is set, then faulted in by
+//! first touch. Both paths register the finished range with CUDA.
 //!
 //! Drop ordering inside [`MmappedPinnedStorage`] guarantees
 //! `cuMemHostUnregister` runs before `munmap`, and the [`Arc<CudaContext>`]
@@ -93,6 +95,7 @@ use cudarc::driver::CudaContext;
 use nix::libc;
 use serde::{Deserialize, Serialize};
 
+use crate::hugepage::{HugepageInfo, read_default_hugepage_size};
 use crate::numa::placement::{
     PageReading, PlacementDecision, check_node_memory_budget, decide_placement,
 };
@@ -109,7 +112,7 @@ pub enum HugepageMode {
     /// Try `MAP_HUGETLB` first; fall back to anon + `MADV_HUGEPAGE`; fall
     /// back to plain anon. Records the actual tier landed on the slab.
     BestEffort,
-    /// Only `MAP_HUGETLB`. Allocation fails if hugepages aren't reserved.
+    /// Only explicit huge pages. Allocation fails if backing cannot be populated.
     Required,
 }
 
@@ -117,7 +120,7 @@ pub enum HugepageMode {
 /// pool so a fallback can be reported in metrics + `/v1/pool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HugepageTier {
-    /// `mmap(MAP_HUGETLB | MAP_HUGE_<size>)` succeeded.
+    /// A fully populated `MAP_HUGETLB` mapping.
     Explicit {
         /// Page size requested via the `MAP_HUGE_*` flag, in bytes.
         page_size: usize,
@@ -270,54 +273,93 @@ impl MmappedPinnedStorage {
     /// and handles thread pinning. If `opt.numa_node` is `None`, the function
     /// does no `mbind` and the OS places the pages.
     pub fn allocate(opt: MmappedPinnedOptions) -> Result<Self> {
+        Self::allocate_with(
+            &opt,
+            &mut LinuxSlabOs,
+            |mmap_guard, hugepage_tier, numa_policy| {
+                let numa_node = opt.numa_node;
+                let ctx_device_id = opt.ctx_device_id;
+                let ctx = crate::device::cuda_context(ctx_device_id)?;
+                ctx.bind_to_thread().map_err(StorageError::Cuda)?;
+
+                let register_guard =
+                    HostRegisterGuard::new(mmap_guard.ptr, mmap_guard.len, ctx.clone())?;
+
+                Ok(Self {
+                    register_guard,
+                    mmap_guard,
+                    hugepage_tier,
+                    placement: HostPlacement {
+                        requested: numa_node,
+                        policy: numa_policy,
+                        fallback: None,
+                        observed: None,
+                    },
+                    ctx,
+                })
+            },
+        )
+    }
+
+    fn allocate_with<Os: SlabOs, T>(
+        opt: &MmappedPinnedOptions,
+        os: &mut Os,
+        register: impl FnOnce(Os::Mapping, HugepageTier, NumaPlacementPolicy) -> Result<T>,
+    ) -> Result<T> {
         if opt.size == 0 {
             return Err(StorageError::AllocationFailed(
                 "zero-sized allocations are not supported".into(),
             ));
         }
-        let MmappedPinnedOptions {
-            size,
-            numa_node,
-            hugepage_mode,
-            hugepage_size,
-            ctx_device_id,
-        } = opt;
 
-        let page_size = hugepage_size.unwrap_or_else(default_hugepage_size);
-        let (mmap_guard, hugepage_tier) = mmap_with_tier(size, page_size, hugepage_mode)?;
+        let size = opt.size;
+        let node = opt.numa_node;
+        let anon_len = round_up(size, system_page_size());
+        let (mapping, tier) = if opt.hugepage_mode == HugepageMode::Disabled {
+            (os.map(anon_len, HugepageTier::None)?, HugepageTier::None)
+        } else {
+            let page_size = opt
+                .hugepage_size
+                .unwrap_or_else(|| read_default_hugepage_size().max(2 * 1024 * 1024));
+            let explicit = HugepageTier::Explicit { page_size };
+            let error = match map_explicit_checked(os, size, page_size, node) {
+                Ok(mapping) => {
+                    let policy = bind_slab(os, &mapping, node)?;
+                    match os.populate(&mapping) {
+                        Ok(()) => return register(mapping, explicit, policy),
+                        Err(error) => format!("MADV_POPULATE_WRITE: {error}"),
+                    }
+                }
+                Err(error) => error.to_string(),
+            };
 
-        let numa_policy = match numa_node {
-            Some(node) => {
-                mbind_to_node(mmap_guard.ptr, mmap_guard.len, node).map_err(|e| {
-                    StorageError::AllocationFailed(format!(
-                        "mbind(MPOL_BIND) on node {}: {}",
-                        node.0, e
-                    ))
-                })?;
-                NumaPlacementPolicy::Bound(node)
+            if opt.hugepage_mode == HugepageMode::Required {
+                let placement = match node {
+                    Some(node) => format!("on node {}", node.0),
+                    None => "with OS placement".to_string(),
+                };
+                return Err(StorageError::AllocationFailed(format!(
+                    "explicit hugetlb required but unavailable {placement} ({size} requested bytes, {page_size} byte pages): {error}"
+                )));
             }
-            None => NumaPlacementPolicy::OsDefault,
+
+            tracing::info!(
+                "explicit MAP_HUGETLB unavailable for {size} bytes ({error}); trying THP"
+            );
+            match os.map(anon_len, HugepageTier::Thp) {
+                Ok(mapping) => (mapping, HugepageTier::Thp),
+                Err(error) => {
+                    tracing::info!(
+                        "THP path failed for {size} bytes ({error}); falling back to plain anon"
+                    );
+                    (os.map(anon_len, HugepageTier::None)?, HugepageTier::None)
+                }
+            }
         };
 
-        first_touch(mmap_guard.ptr, mmap_guard.len, hugepage_tier);
-
-        let ctx = crate::device::cuda_context(ctx_device_id)?;
-        ctx.bind_to_thread().map_err(StorageError::Cuda)?;
-
-        let register_guard = HostRegisterGuard::new(mmap_guard.ptr, mmap_guard.len, ctx.clone())?;
-
-        Ok(Self {
-            register_guard,
-            mmap_guard,
-            hugepage_tier,
-            placement: HostPlacement {
-                requested: numa_node,
-                policy: numa_policy,
-                fallback: None,
-                observed: None,
-            },
-            ctx,
-        })
+        let policy = bind_slab(os, &mapping, node)?;
+        os.touch(&mapping);
+        register(mapping, tier, policy)
     }
 
     /// User-requested size in bytes. May be less than [`Self::mapped_len`]
@@ -624,7 +666,7 @@ pub(crate) fn map_place_register<T, R: Into<PageReading>>(
         PlacementDecision::OsDefault(reason) => (NumaPlacementPolicy::OsDefault, Some(reason)),
     };
 
-    first_touch(mmap.ptr, mmap.len, HugepageTier::None);
+    first_touch(mmap.ptr, mmap.len);
 
     // Read the kernel's view of the first, middle and last page before
     // registration (the driver may change the policy when it registers).
@@ -772,60 +814,122 @@ impl Drop for HostRegisterGuard {
     }
 }
 
-fn mmap_with_tier(
-    size: usize,
-    page_size: usize,
-    mode: HugepageMode,
-) -> Result<(MmapGuard, HugepageTier)> {
-    match mode {
-        HugepageMode::Disabled => mmap_anon(size).map(|g| (g, HugepageTier::None)),
-        HugepageMode::Required => mmap_explicit(size, page_size)
-            .map(|g| (g, HugepageTier::Explicit { page_size }))
-            .map_err(|e| {
-                StorageError::AllocationFailed(format!(
-                    "explicit hugetlb required but unavailable ({} bytes, {} byte pages): {}",
-                    size, page_size, e
-                ))
-            }),
-        HugepageMode::BestEffort => match mmap_explicit(size, page_size) {
-            Ok(g) => Ok((g, HugepageTier::Explicit { page_size })),
-            Err(huge_err) => {
-                tracing::info!(
-                    "explicit MAP_HUGETLB unavailable for {} bytes ({}); trying THP",
-                    size,
-                    huge_err
-                );
-                match mmap_anon_thp(size) {
-                    Ok(g) => Ok((g, HugepageTier::Thp)),
-                    Err(thp_err) => {
-                        tracing::info!(
-                            "THP path failed for {} bytes ({}); falling back to plain anon",
-                            size,
-                            thp_err
-                        );
-                        mmap_anon(size).map(|g| (g, HugepageTier::None))
-                    }
-                }
-            }
-        },
+trait SlabOs {
+    type Mapping;
+
+    fn map(&mut self, len: usize, tier: HugepageTier) -> Result<Self::Mapping>;
+    fn bind(&mut self, mapping: &Self::Mapping, node: NumaNode) -> std::result::Result<(), String>;
+    fn hugepage_info(&mut self) -> HugepageInfo;
+    fn populate(&mut self, mapping: &Self::Mapping) -> std::io::Result<()>;
+    fn touch(&mut self, mapping: &Self::Mapping);
+}
+
+struct LinuxSlabOs;
+
+impl SlabOs for LinuxSlabOs {
+    type Mapping = MmapGuard;
+
+    fn map(&mut self, len: usize, tier: HugepageTier) -> Result<MmapGuard> {
+        match tier {
+            HugepageTier::Explicit { page_size } => mmap_explicit(len, page_size),
+            HugepageTier::Thp => mmap_anon_thp(len),
+            HugepageTier::None => mmap_anon_len(len),
+        }
+    }
+
+    fn bind(&mut self, mapping: &MmapGuard, node: NumaNode) -> std::result::Result<(), String> {
+        mbind_to_node(mapping.ptr, mapping.len, node)
+    }
+
+    fn hugepage_info(&mut self) -> HugepageInfo {
+        HugepageInfo::discover()
+    }
+
+    fn populate(&mut self, mapping: &MmapGuard) -> std::io::Result<()> {
+        // Fault in writable pages under the installed policy. A failure can
+        // leave part of the range populated, so the caller drops the mapping.
+        let result = unsafe {
+            libc::madvise(
+                mapping.ptr as *mut libc::c_void,
+                mapping.len,
+                libc::MADV_POPULATE_WRITE,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn touch(&mut self, mapping: &MmapGuard) {
+        first_touch(mapping.ptr, mapping.len);
     }
 }
 
+fn bind_slab<Os: SlabOs>(
+    os: &mut Os,
+    mapping: &Os::Mapping,
+    node: Option<NumaNode>,
+) -> Result<NumaPlacementPolicy> {
+    let Some(node) = node else {
+        return Ok(NumaPlacementPolicy::OsDefault);
+    };
+    os.bind(mapping, node).map_err(|error| {
+        StorageError::AllocationFailed(format!("mbind(MPOL_BIND) on node {}: {error}", node.0))
+    })?;
+    Ok(NumaPlacementPolicy::Bound(node))
+}
+
+fn map_explicit_checked<Os: SlabOs>(
+    os: &mut Os,
+    size: usize,
+    page_size: usize,
+    node: Option<NumaNode>,
+) -> Result<Os::Mapping> {
+    if map_huge_flag_for(page_size).is_none() {
+        return Err(StorageError::AllocationFailed(format!(
+            "no MAP_HUGE_* flag known for page size {page_size} bytes"
+        )));
+    }
+    let len = size
+        .checked_next_multiple_of(page_size)
+        .ok_or_else(|| StorageError::AllocationFailed("rounded hugetlb length overflows".into()))?;
+    if let Some(node) = node {
+        let free = os
+            .hugepage_info()
+            .free_bytes_on_node(node, page_size)
+            .ok_or_else(|| {
+                StorageError::AllocationFailed(format!(
+                    "no hugepage pool with {page_size} byte pages on node {}",
+                    node.0
+                ))
+            })?;
+        if free < len as u64 {
+            return Err(StorageError::AllocationFailed(format!(
+                "node {} has {free} free bytes for {len} rounded bytes",
+                node.0
+            )));
+        }
+    }
+    os.map(len, HugepageTier::Explicit { page_size })
+}
+
 fn mmap_anon(size: usize) -> Result<MmapGuard> {
-    let len = round_up(size, system_page_size());
+    mmap_anon_len(round_up(size, system_page_size()))
+}
+
+fn mmap_anon_len(len: usize) -> Result<MmapGuard> {
     do_mmap(len, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, 0)
 }
 
-fn mmap_anon_thp(size: usize) -> Result<MmapGuard> {
-    let len = round_up(size, system_page_size());
-    let g = do_mmap(len, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, 0)?;
+fn mmap_anon_thp(len: usize) -> Result<MmapGuard> {
+    let g = mmap_anon_len(len)?;
     // Best-effort hint; ignore failures (e.g. THP disabled at boot).
     let _ = unsafe { libc::madvise(g.ptr as *mut libc::c_void, g.len, libc::MADV_HUGEPAGE) };
     Ok(g)
 }
 
-fn mmap_explicit(size: usize, page_size: usize) -> Result<MmapGuard> {
-    let len = round_up(size, page_size);
+fn mmap_explicit(len: usize, page_size: usize) -> Result<MmapGuard> {
     let huge_flag = map_huge_flag_for(page_size).ok_or_else(|| {
         StorageError::AllocationFailed(format!(
             "no MAP_HUGE_* flag known for page size {} bytes",
@@ -923,11 +1027,8 @@ fn node_mask(node: NumaNode) -> (Vec<u64>, usize) {
 /// Touch one byte per page so first-touch lands pages on the calling
 /// thread's CPU's NUMA node. For a target node, the caller pins the thread
 /// before invoking.
-fn first_touch(addr: usize, len: usize, tier: HugepageTier) {
-    let step = match tier {
-        HugepageTier::Explicit { page_size } => page_size,
-        HugepageTier::Thp | HugepageTier::None => system_page_size(),
-    };
+fn first_touch(addr: usize, len: usize) {
+    let step = system_page_size();
     let mut off = 0usize;
     while off < len {
         unsafe {
@@ -948,12 +1049,6 @@ fn system_page_size() -> usize {
         n if n > 0 => n as usize,
         _ => 4096,
     }
-}
-
-fn default_hugepage_size() -> usize {
-    crate::hugepage::HugepageInfo::discover()
-        .default_size_bytes
-        .max(2 * 1024 * 1024)
 }
 
 fn round_up(size: usize, page: usize) -> usize {
@@ -979,6 +1074,9 @@ fn map_huge_flag_for(page_size: usize) -> Option<libc::c_int> {
     }
     Some(log2 << libc::MAP_HUGE_SHIFT)
 }
+
+#[cfg(test)]
+mod bound_hugetlb;
 
 #[cfg(test)]
 mod tests {
