@@ -33,7 +33,7 @@ pub mod worker_pool;
 
 pub use placement::{MemPolicyMode, PagePlacement, page_placement};
 
-use cudarc::driver::{result::device as cuda_device, sys as cuda_sys};
+use cudarc::driver::{result as cuda_result, result::device as cuda_device, sys as cuda_sys};
 use nix::libc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -163,8 +163,8 @@ fn get_numa_node_from_nvidia_smi(pci_address: &str) -> Option<NumaNode> {
 /// `None` if the NUMA node cannot be determined, signaling the caller to skip
 /// NUMA-aware allocation entirely rather than guessing wrong.
 ///
-/// `CUDA_VISIBLE_DEVICES` is handled transparently because `CudaContext::new(ordinal)`
-/// operates on the process-local device index.
+/// The CUDA driver resolves the process-local device index after applying
+/// `CUDA_VISIBLE_DEVICES`.
 ///
 /// # Arguments
 /// * `device_id` - CUDA device index (0, 1, 2, ...) as seen by the process
@@ -383,7 +383,29 @@ fn normalize_pci_address(s: &str) -> Option<String> {
     Some(PciAddress::parse(s)?.to_string())
 }
 
+fn ensure_cuda_driver_initialized() -> Option<()> {
+    static READY: OnceLock<()> = OnceLock::new();
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+    if READY.get().is_none() {
+        // Serialize the first initialization and allow retries after failure.
+        let _guard = INIT_LOCK.lock().unwrap();
+        if READY.get().is_none() {
+            // SAFETY: The probe only checks whether the shared library can be loaded.
+            if !unsafe { cuda_sys::is_culib_present() } {
+                return None;
+            }
+            cuda_result::init().ok()?;
+            READY.get_or_init(|| ());
+        }
+    }
+    Some(())
+}
+
 /// Get the PCI bus address for a CUDA device via the CUDA driver API.
+///
+/// Initializes the driver on demand. Context creation and ownership stay with
+/// the caller. Returns `None` if the driver or device is unavailable.
 ///
 /// Returns a lowercase PCI address whose domain width matches sysfs on the
 /// running kernel (4 hex chars on x86, 8 on Grace / GB200), so the returned
@@ -392,19 +414,12 @@ fn normalize_pci_address(s: &str) -> Option<String> {
 /// `device_id` is a CUDA ordinal, so the result is subject to
 /// `CUDA_VISIBLE_DEVICES` remapping.
 pub fn get_pci_bus_address_from_cuda(device_id: u32) -> Option<String> {
-    // SAFETY: We're calling CUDA driver API functions with valid device ordinals.
-    // cuDeviceGet and get_attribute are safe as long as CUDA is initialized
-    // (which CudaContext::new handles).
-    unsafe {
-        let mut dev = std::mem::MaybeUninit::uninit();
-        if cuda_sys::cuDeviceGet(dev.as_mut_ptr(), device_id as i32)
-            .result()
-            .is_err()
-        {
-            return None;
-        }
-        let dev = dev.assume_init();
+    let ordinal = i32::try_from(device_id).ok()?;
+    ensure_cuda_driver_initialized()?;
+    let dev = cuda_device::get(ordinal).ok()?;
 
+    // SAFETY: The initialized driver returned this device for the given ordinal.
+    unsafe {
         let domain = cuda_device::get_attribute(
             dev,
             cuda_sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID,
@@ -835,11 +850,10 @@ mod cuda_tests {
 
     #[test]
     fn test_get_pci_bus_address_from_cuda() {
-        // The driver answers only after it is initialized; a context does
-        // that. Without it, the result depends on which test ran first.
+        // Exercise the lookup after creating a CUDA context.
         crate::device::cuda_context(0).expect("GPU 0 must be visible for this test");
         let addr = get_pci_bus_address_from_cuda(0).expect("should get PCI address for GPU 0");
-        // Validate BDF format: DDDD:BB:DD.0
+        // Validate the PCI address format for the running kernel.
         let parts: Vec<&str> = addr.split(':').collect();
         assert_eq!(
             parts.len(),
@@ -847,15 +861,14 @@ mod cuda_tests {
             "PCI address should have 3 colon-separated parts: {}",
             addr
         );
-        assert_eq!(parts[0].len(), 4, "domain should be 4 hex chars: {}", addr);
+        assert_eq!(parts[0].len(), sysfs_pci_domain_width(), "{addr}");
         assert!(parts[2].ends_with(".0"), "should end with .0: {}", addr);
         println!("GPU 0 PCI address: {}", addr);
     }
 
     #[test]
     fn test_read_numa_node_from_sysfs_real_gpu() {
-        // The driver answers only after it is initialized; a context does
-        // that. Without it, the result depends on which test ran first.
+        // Keep this check on the path used by callers with a CUDA context.
         crate::device::cuda_context(0).expect("GPU 0 must be visible for this test");
         let addr = get_pci_bus_address_from_cuda(0).expect("should get PCI address for GPU 0");
         if let Some(node) = read_numa_node_from_sysfs(&addr) {
