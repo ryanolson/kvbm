@@ -36,7 +36,88 @@ G2 `BlockManager` exposes the aggregate capacity, so TP=2 has twice the deduplic
 lower-tier capacity of one worker. G1 allocation must assign the same logical
 destination block IDs on every replica.
 
+### Resource scope of a lineage hash
+
+`SequenceHash` names token content, absolute position, and prefix lineage. It
+does not name a loop pass, a stream, or a model layout. Two payloads at the same
+positions with the same tokens and salt therefore produce the same hash, even
+when they belong to different attention groups.
+
+The base contract is:
+
+- **One resource, one primary.** A `BlockManager` keeps one primary block per
+  `SequenceHash` in `active_by_hash`. With `BlockDuplicationPolicy::Reject`, the
+  second registration returns the existing primary and sends the new slot back
+  to the reset pool. With `Allow`, the second slot is a duplicate, but a hash
+  lookup still returns the primary; the duplicate is not addressable by hash.
+  A second payload at the same positions must not be registered in the first
+  resource's manager.
+- **One registry and manager per resource.** The connector and Rhino build a
+  distinct `BlockRegistry` and `BlockManager` for each `LogicalResourceId`.
+  The logical identity is `(LogicalResourceId, SequenceHash)`. A lookup asks the
+  resource's manager; equal hashes in two resources stay independent.
+- **The untiered event stream has no resource field.** A hash-only consumer
+  cannot tell two resources' equal hashes apart. Rhino, a downstream caller
+  that kvbm does not pin, attaches events to only one registry
+  (`KvBlockRegistries::for_model`), so its secondary resource publishes nothing
+  there. In kvbm, attach the `EventsManager` to the primary resource's registry
+  only. The KVBM vLLM connector currently attaches the same `EventsManager` to
+  every resource registry
+  (`crates/kvbm-connector/src/connector/leader/construct.rs:397-398`). With
+  equal hashes in two resources it can publish a second Create and a premature
+  Remove for the same hash. Closing that gap is a connector follow-up; this base
+  proof keeps the event shape unchanged.
+
+Legacy base lookup is unchanged: `BlockManager::match_blocks` preserves the
+positional lineage and resolves a hash from that manager's active or inactive
+pool. The fixture is
+`crates/kvbm-logical/src/manager/tests/loop_resource.rs`.
+
+### Base page and pool accounting
+
+A block-backed resource can own more than one backing pool. The base KV latent
+and the applicable indexer pool are the first case. Three capacities must stay
+separate:
+
+- **Configured** is `LayoutConfig::num_blocks`, the page count the model asks
+  for.
+- **Reserved** is the accounting footprint. Round each pool's bytes per page up
+  to `LayoutConfig::alignment`, then multiply by the configured page count
+  (`RaggedLayerSeparateLayout::required_allocations`). This is accounting, not
+  acceptance: `PhysicalLayoutBuilder` accepts and allocates the exact supplied
+  region sizes, and the layout addresses the exact stride inside them. In the
+  fixture, N=3, alignment 64 and pools [16, 24] give exact regions [48, 72]
+  (120 bytes) and an aligned reservation [192, 192] (384 bytes). 264 of the 384
+  reserved bytes are unused because the stride is exact. The proof is
+  `base_capacity_builder_accepts_exact_regions_and_accounts_aligned`; the direct
+  layout test `base_capacity_two_pool_footprint_includes_aligned_pools` keeps
+  the same math as a unit test.
+- **Live** is the pages a `BlockManager` currently owns. Admission uses the
+  page count, not the byte estimate: with N pages pinned, page N+1 is refused
+  and the N pins stay valid. The fixtures are
+  `crates/kvbm-physical/src/layout/ragged_layer_separate.rs`
+  (`base_capacity_two_pool_footprint_includes_aligned_pools`) and
+  `crates/kvbm-engine/src/g2_capacity/tests/base_capacity.rs`
+  (`base_capacity_refuses_one_more_page_without_dropping_pins`).
+
+A reconstructed `PhysicalLayout::from_descriptor` reports the actual regions in
+the descriptor, not the local aligned reservation. The fixture is
+`base_capacity_descriptor_reports_exact_regions`.
+
+The exact block footprint is the sum of every pool (`Layout::bytes_per_block`).
+`LayoutConfig` can describe only uniform dimensions, so it cannot represent
+unequal pools: its `required_bytes`/`num_blocks` is not the footprint of a
+ragged resource. The connector's `resource_tiers` still derives its lower-tier
+byte estimate from `LayoutConfig` and splits the result equally by resource
+count (`crates/kvbm-connector/src/connector/leader/construct/resources/mod.rs`).
+That equal split is why a tiny private window must not become a second managed
+resource: it would receive an equal share of host pages while its byte estimate
+would not describe its pools. The Rhino caller builds the real two-pool layout
+with `ragged_layer_separate` and its per-pool region bytes. The fixture
+`base_capacity_resource_tiers_split_is_equal` records the equal split.
+
 ## Transfer bookkeeping
+
 
 Offload takes paired `(replicated G1 ID, global G2 ID)` values. Each rank keeps
 only pairs whose G2 owner is that rank, translates the global G2 ID to its local

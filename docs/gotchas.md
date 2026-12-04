@@ -179,8 +179,42 @@ label even if another test logs a pause first.
 Check the manager, leaf tenure, and ordered physical source slots before
 promoting any selected block. An ancestor can move to a new slot between a
 separate check and pin while the leaf and every logical hash stay the same.
+If the ancestor returns to the original slot with the same hash, the slot check
+passes even if its inactive tenure changed.
 
 Test by preparing a root and child, releasing the root with reset, and
 registering the root in another slot. Check that a hash-only pin accepts the
 replacement and that the prepared pin rejects before changing any tenure.
 [Relocation test](../crates/kvbm-logical/src/manager/tests/inactive_lineage_hold.rs)
+
+## Scope a shared lineage hash by its resource
+
+Keep one registry and manager for each logical resource, and look up a block
+through that resource. A positional lineage hash names tokens, position, and
+ancestry, not a loop pass or stream. Within one resource the store keeps one
+primary per hash: `Reject` returns the existing primary and discards the new
+payload, and `Allow` keeps a duplicate that a hash lookup cannot reach. The
+untiered event stream carries no resource. To comply, attach the
+`EventsManager` to the primary resource's registry only and leave every other
+resource's registry without one; or add a resource to the event before
+publishing a second resource. Rhino's downstream `KvBlockRegistries` does the
+first. The KVBM vLLM connector still attaches one `EventsManager` to every
+resource registry, so equal hashes in two resources can publish a duplicate
+Create or a premature Remove; keep equal hashes off its live event stream until
+that connector is fixed.
+
+Test two payloads with the same hash in one resource, then the same hash in two
+resources with distinct registries. The first must return the existing primary;
+the second must return each resource's own block.
+[Resource identity tests](../crates/kvbm-logical/src/manager/tests/loop_resource.rs)
+
+## Populate explicit huge pages before accessing them
+
+Check free pages on the bound node against the rounded mapping length.
+Another process can take pages after that check. Populate the full range
+with a fallible kernel call after binding. If it fails, unmap the whole
+range before falling back or returning an error.
+
+Test a pool that passes the check, then fail population after one page.
+Verify that the allocator discards the mapping before it touches fallback
+pages. [Bound hugepage tests](../crates/kvbm-memory/src/mmap_pinned/bound_hugetlb.rs)

@@ -13,7 +13,8 @@ use anyhow::{Context, Result};
 use axum::{Json, Router, extract::State, routing::get};
 use velo_hub::store::Removal;
 use velo_hub::{
-    Committed, Extension, Hub, HubBuilder, RegistrationView, Rejection, ServerConfig, Txn,
+    Committed, Extension, Hub, HubBuilder, IntoExtension, RegistrationView, Rejection,
+    ServerConfig, Txn,
 };
 
 use crate::features::{FeatureConfigRequirements, KvbmFeature};
@@ -185,6 +186,19 @@ impl HubServerBuilder {
         });
         self.installs.push(Box::new(move |builder: HubBuilder| {
             builder.extension(feature)
+        }));
+        self
+    }
+
+    /// Serve a plain `velo-hub` extension alongside the kvbm features.
+    ///
+    /// Unlike [`Self::extension`], the extension does not need a [`FeatureKey`]
+    /// and is not advertised in `GET /v1/ext/kvbm/config`. Its routes mount at
+    /// `/v1/ext/{E::NAME}` and it participates in the normal `velo-hub` lifecycle.
+    pub fn velo_extension<E: Extension>(mut self, extension: impl IntoExtension<E>) -> Self {
+        let extension = extension.into_extension();
+        self.installs.push(Box::new(move |builder: HubBuilder| {
+            builder.extension(extension)
         }));
         self
     }
