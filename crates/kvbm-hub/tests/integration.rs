@@ -635,6 +635,7 @@ async fn indexer_find_blocks_velo_lookup() {
     mgr.indexes()
         .bind(
             holder.as_u128(),
+            &[],
             &manifest,
             kvbm_logical::events::CreateKind::Block,
             None,
@@ -752,6 +753,7 @@ async fn wire_indexer_participant(
                 max_seq_len: None,
                 manifest: indexer_manifest(),
                 create_kind: kvbm_logical::events::CreateKind::Block,
+                lane_holders: Vec::new(),
             })],
             Some(kvbm_hub::protocol::RuntimeConfigSummary {
                 block_size: Some(IDX_BLOCK_SIZE),

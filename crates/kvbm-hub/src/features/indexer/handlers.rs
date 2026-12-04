@@ -30,10 +30,10 @@ use super::protocol::{
 
 /// Build the indexer-lookup velo handler over manifest-scoped indexes.
 ///
-/// Resolves the candidate hashes to the deepest indexed block and its holders
-/// via [`ManifestIndexes::query_holders`], reconstructing each holder's
-/// [`InstanceId`] from the raw `u128` the index stores (publishers stamp
-/// `velo_id.as_u128()`). Request hashes must be ordered by ascending
+/// Resolves the candidate hashes to the deepest indexed block and the
+/// instances that hold it via [`ManifestIndexes::query_holders`], which names
+/// the owning instance of each lane holder. Each instance id is the raw
+/// `u128` of its [`InstanceId`]. Request hashes must be ordered by ascending
 /// `position()`; unsorted input may return a shallower match. Returns
 /// `Ok(None)` on a full miss.
 pub fn create_query_handler(indexes: Arc<ManifestIndexes>) -> Handler {

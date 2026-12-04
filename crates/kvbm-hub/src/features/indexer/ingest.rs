@@ -263,7 +263,7 @@ mod tests {
         let manifest = test_manifest();
         let indexes = Arc::new(ManifestIndexes::new(128, 4).unwrap());
         indexes
-            .bind(instance.as_u128(), &manifest, CreateKind::Block, None)
+            .bind(instance.as_u128(), &[], &manifest, CreateKind::Block, None)
             .unwrap();
         let registered = Arc::new(RwLock::new(HashSet::from([instance])));
         IngestSinks {

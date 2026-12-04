@@ -210,6 +210,10 @@ pub struct InstanceBinding {
     pub manifest: String,
     /// The create-event kind accepted for this binding.
     pub create_kind: CreateKind,
+    /// The lane holders of the instance as decimal `u128` strings, sorted.
+    /// Each lane holder publishes the events of one lane of the instance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lane_holders: Vec<String>,
 }
 
 /// One indexed block: a positional-lineage hash and the instances holding it.
@@ -223,6 +227,7 @@ pub struct IndexEntry {
     /// Block position decoded from the PLH.
     pub position: u64,
     /// Instance ids (decimal `u128` strings) currently holding this block.
+    /// A block that a lane holder holds names the instance of the lane.
     pub instances: Vec<String>,
 }
 
