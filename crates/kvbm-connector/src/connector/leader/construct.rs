@@ -394,6 +394,9 @@ pub(super) async fn build_engine_stack(c: &Construction) -> Result<EngineStack> 
     for (&resource, layout) in &reference_resources.resources {
         let mut registry_builder = BlockRegistry::builder()
             .frequency_tracker(FrequencyTrackingCapacity::Medium.create_tracker());
+        // FIXME: Attach the manager to the primary resource only. An event does
+        // not name its resource, so equal hashes in two resources can publish a
+        // second Create, or a Remove while the other resource holds the block.
         if let Some(em) = events_manager.clone() {
             registry_builder = registry_builder.event_manager(em);
         }

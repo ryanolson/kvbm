@@ -99,6 +99,9 @@ When modifying code, evaluate and update related documentation so it stays accur
 - **Inline docs**: keep function signatures, parameters, and usage examples current.
 - **Remove stale references**: if an API/module is removed, remove its doc references —
   don't leave orphans. Any symbol used in docs must be defined before first use.
+- **[Invariants](docs/invariants.md)**: before you change a part, read its section. Change
+  the page only when the design changes. The lesson from a race or a flaky test goes in the
+  doc comment of its regression test.
 
 ## Active Plan
 
