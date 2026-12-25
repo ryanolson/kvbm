@@ -423,6 +423,14 @@ pub struct IndexerFeatureConfig {
     pub manifest: CacheManifest,
     /// The event kind this publisher emits.
     pub create_kind: CreateKind,
+    /// The holders that publish the events of the execution lanes (ADP) of
+    /// this instance, one for each lane. The hub does not read their order.
+    /// Each lane holder publishes under its own id, so a router reads the
+    /// depth of each lane. A remote lookup names
+    /// the instance for a hit of a lane holder. Empty when the instance
+    /// publishes all its events under its own id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lane_holders: Vec<InstanceId>,
 }
 
 /// Configuration payload for the P2P feature. Carries the
@@ -653,6 +661,7 @@ mod tests {
             )
             .unwrap(),
             create_kind: CreateKind::Block,
+            lane_holders: Vec::new(),
         };
         let mut wire = serde_json::to_value(config).unwrap();
         wire["manifest"]["model"]["architecture"] = serde_json::json!("");

@@ -47,6 +47,7 @@ pub(in crate::connector::leader) async fn wire_remote_search(
             max_seq_len: runtime.config().max_seq_len,
             manifest,
             create_kind: kvbm_logical::events::CreateKind::Block,
+            lane_holders: Vec::new(),
         }),
     ];
     let foundation = cd::wiring::wire_hub(runtime, &stack.instance_leader, handshake, features)

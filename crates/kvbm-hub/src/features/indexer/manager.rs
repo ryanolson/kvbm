@@ -263,18 +263,7 @@ impl IndexerManager {
             .map(|s| s.iter().map(|id| id.as_u128().to_string()).collect())
             .unwrap_or_default();
         instances.sort();
-        let bindings = self
-            .indexes
-            .bindings()
-            .into_iter()
-            .map(
-                |(instance, manifest, create_kind)| protocol::InstanceBinding {
-                    instance: instance.to_string(),
-                    manifest: manifest.to_string(),
-                    create_kind,
-                },
-            )
-            .collect();
+        let bindings = self.indexes.bindings();
         InstancesResponse {
             instances,
             bindings,
@@ -509,10 +498,16 @@ impl Extension for IndexerManager {
             )));
         }
         self.indexes
-            .check_bind(&cfg.manifest, cfg.create_kind)
+            .check_bind(
+                txn.owner.as_u128(),
+                &lane_holder_ids(&cfg),
+                &cfg.manifest,
+                cfg.create_kind,
+            )
             .map_err(|error| Rejection::bad_request(format!("indexer binding: {error}")))?;
         tracing::debug!(
             instance = %txn.owner,
+            lane_holders = cfg.lane_holders.len(),
             max_seq_len = ?cfg.max_seq_len,
             num_positions = self.indexes.max_seq_len() / self.indexes.block_size(),
             "indexer participation staged"
@@ -532,6 +527,7 @@ impl Extension for IndexerManager {
         };
         if let Err(error) = self.indexes.bind(
             instance_id.as_u128(),
+            &lane_holder_ids(&cfg),
             &cfg.manifest,
             cfg.create_kind,
             cfg.max_seq_len,
@@ -577,6 +573,15 @@ impl IndexerManager {
             set.remove(&instance_id);
         }
     }
+}
+
+/// The lane holders of an indexer registration, as the ids that its events
+/// carry.
+fn lane_holder_ids(cfg: &crate::protocol::IndexerFeatureConfig) -> Vec<u128> {
+    cfg.lane_holders
+        .iter()
+        .map(|holder| holder.as_u128())
+        .collect()
 }
 
 /// Routes mounted on both ports. `POST /query` is here despite its verb: it is
@@ -678,6 +683,7 @@ mod tests {
             )
             .unwrap(),
             create_kind: kvbm_logical::events::CreateKind::Block,
+            lane_holders: Vec::new(),
         })
     }
 

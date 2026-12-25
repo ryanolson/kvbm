@@ -294,6 +294,7 @@ mod tests {
             )
             .unwrap(),
             create_kind: kvbm_logical::events::CreateKind::Block,
+            lane_holders: Vec::new(),
         }
     }
 

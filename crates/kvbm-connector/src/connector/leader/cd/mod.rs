@@ -111,6 +111,7 @@ pub(super) async fn wire_disagg(
             max_seq_len: runtime.config().max_seq_len,
             manifest,
             create_kind: kvbm_logical::events::CreateKind::Block,
+            lane_holders: Vec::new(),
         })
     } else {
         None
